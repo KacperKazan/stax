@@ -1,3 +1,5 @@
+use crate::commands::restack_conflict::{print_restack_conflict, RestackConflictContext};
+use crate::commands::restack_parent::normalize_scope_parents_for_restack;
 use crate::config::Config;
 use crate::engine::{BranchMetadata, Stack};
 use crate::git::{GitRepo, RebaseResult};
@@ -9,13 +11,18 @@ use colored::Colorize;
 pub fn run(auto_stash_pop: bool) -> Result<()> {
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
-    let stack = Stack::load(&repo)?;
+    let mut stack = Stack::load(&repo)?;
 
     // Scope is current branch + descendants (excluding trunk); evaluate
     // restack status live per branch while walking this order.
     let mut upstack = vec![current.clone()];
     upstack.extend(stack.descendants(&current));
     upstack.retain(|b| b != &stack.trunk);
+
+    let normalized = normalize_scope_parents_for_restack(&repo, &upstack, false)?;
+    if normalized > 0 {
+        stack = Stack::load(&repo)?;
+    }
 
     let branches_to_restack = branches_needing_restack(&stack, &upstack);
 
@@ -70,6 +77,8 @@ pub fn run(auto_stash_pop: bool) -> Result<()> {
     tx.set_plan_summary(summary);
     tx.snapshot()?;
 
+    let mut completed_branches = Vec::new();
+
     for branch in &upstack {
         let live_stack = Stack::load(&repo)?;
         let needs_restack = live_stack
@@ -92,7 +101,12 @@ pub fn run(auto_stash_pop: bool) -> Result<()> {
             meta.parent_branch_name.blue()
         );
 
-        match repo.rebase_branch_onto(branch, &meta.parent_branch_name, auto_stash_pop)? {
+        match repo.rebase_branch_onto_with_provenance(
+            branch,
+            &meta.parent_branch_name,
+            &meta.parent_branch_revision,
+            auto_stash_pop,
+        )? {
             RebaseResult::Success => {
                 let new_parent_rev = repo.branch_commit(&meta.parent_branch_name)?;
                 let updated_meta = BranchMetadata {
@@ -104,13 +118,25 @@ pub fn run(auto_stash_pop: bool) -> Result<()> {
                 // Record the after-OID for this branch
                 tx.record_after(&repo, branch)?;
 
+                completed_branches.push(branch.clone());
                 println!("    {}", "✓ done".green());
             }
             RebaseResult::Conflict => {
                 println!("    {}", "✗ conflict".red());
-                println!();
-                println!("{}", "Resolve conflicts and run:".yellow());
-                println!("  {}", "stax continue".cyan());
+                print_restack_conflict(
+                    &repo,
+                    &RestackConflictContext {
+                        branch,
+                        parent_branch: &meta.parent_branch_name,
+                        completed_branches: &completed_branches,
+                        remaining_branches: upstack
+                            .iter()
+                            .position(|candidate| candidate == branch)
+                            .map(|index| upstack.len().saturating_sub(index + 1))
+                            .unwrap_or(0),
+                        continue_commands: &["stax resolve", "stax continue"],
+                    },
+                );
 
                 // Finish transaction with error
                 tx.finish_err("Rebase conflict", Some("rebase"), Some(branch))?;

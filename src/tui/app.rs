@@ -5,6 +5,7 @@ use crate::git::GitRepo;
 use crate::remote::RemoteInfo;
 use anyhow::Result;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// A line in a diff with its type
@@ -128,6 +129,17 @@ pub struct ReorderState {
     pub preview: ReorderPreview,
 }
 
+/// A linked worktree entry for TUI display
+#[derive(Debug, Clone)]
+pub struct WorktreeDisplay {
+    pub name: String,
+    pub branch: String,
+    #[allow(dead_code)] // stored for future open-from-TUI action
+    pub path: PathBuf,
+    pub exists: bool,
+    pub is_current: bool,
+}
+
 /// Main application state
 pub struct App {
     pub stack: Stack,
@@ -152,6 +164,7 @@ pub struct App {
     pub should_quit: bool,
     pub needs_refresh: bool,
     pub reorder_state: Option<ReorderState>,
+    pub worktrees: Vec<WorktreeDisplay>,
     diff_cache: HashMap<String, CachedDiff>,
 }
 
@@ -164,6 +177,8 @@ impl App {
         let cache = CiCache::load(git_dir);
         let config = Config::load()?;
         let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
+
+        let worktrees = load_worktrees(&repo);
 
         let mut app = Self {
             stack,
@@ -187,6 +202,7 @@ impl App {
             should_quit: false,
             needs_refresh: true,
             reorder_state: None,
+            worktrees,
             diff_cache: HashMap::new(),
         };
 
@@ -202,6 +218,7 @@ impl App {
         self.stack = Stack::load(&self.repo)?;
         self.current_branch = self.repo.current_branch()?;
         self.branches = self.build_branch_list()?;
+        self.worktrees = load_worktrees(&self.repo);
         self.diff_cache.clear();
         self.needs_refresh = false;
         self.update_diff();
@@ -243,21 +260,62 @@ impl App {
         &self,
         result: &mut Vec<BranchDisplay>,
         branch: &str,
-        column: usize,
+        base_column: usize,
         max_column: &mut usize,
     ) -> Result<()> {
-        *max_column = (*max_column).max(column);
+        #[derive(Clone)]
+        struct Frame {
+            branch: String,
+            column: usize,
+            expanded: bool,
+        }
 
-        if let Some(info) = self.stack.branches.get(branch) {
-            let mut children: Vec<&String> = info.children.iter().collect();
-            children.sort();
+        let mut stack_frames = vec![Frame {
+            branch: branch.to_string(),
+            column: base_column,
+            expanded: false,
+        }];
+        let mut visiting = std::collections::HashSet::new();
+        let mut emitted = std::collections::HashSet::new();
 
-            for (i, child) in children.iter().enumerate() {
-                self.collect_branches(result, child, column + i, max_column)?;
+        while let Some(frame) = stack_frames.pop() {
+            if frame.expanded {
+                visiting.remove(&frame.branch);
+                if emitted.insert(frame.branch.clone()) {
+                    result.push(self.create_branch_display(&frame.branch, frame.column, false)?);
+                }
+                continue;
+            }
+
+            if emitted.contains(&frame.branch) || !visiting.insert(frame.branch.clone()) {
+                continue;
+            }
+
+            *max_column = (*max_column).max(frame.column);
+            stack_frames.push(Frame {
+                branch: frame.branch.clone(),
+                column: frame.column,
+                expanded: true,
+            });
+
+            if let Some(info) = self.stack.branches.get(&frame.branch) {
+                let mut children: Vec<&String> = info.children.iter().collect();
+                children.sort();
+
+                for (i, child) in children.into_iter().enumerate().rev() {
+                    if emitted.contains(child) || visiting.contains(child) {
+                        continue;
+                    }
+
+                    stack_frames.push(Frame {
+                        branch: child.clone(),
+                        column: frame.column + i,
+                        expanded: false,
+                    });
+                }
             }
         }
 
-        result.push(self.create_branch_display(branch, column, false)?);
         Ok(())
     }
 
@@ -724,4 +782,20 @@ impl App {
     pub fn clear_reorder_state(&mut self) {
         self.reorder_state = None;
     }
+}
+
+/// Load linked worktrees from git (best-effort; returns empty list on error).
+fn load_worktrees(repo: &GitRepo) -> Vec<WorktreeDisplay> {
+    repo.list_worktrees()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|worktree| !worktree.is_main)
+        .map(|worktree| WorktreeDisplay {
+            name: worktree.name,
+            branch: worktree.branch.unwrap_or_else(|| "(detached)".to_string()),
+            path: worktree.path.clone(),
+            exists: worktree.path.exists(),
+            is_current: worktree.is_current,
+        })
+        .collect()
 }

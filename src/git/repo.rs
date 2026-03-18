@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use git2::{BranchType, Repository};
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -8,10 +10,49 @@ pub struct GitRepo {
     repo: Repository,
 }
 
+pub fn checkout_branch_in(workdir: &Path, branch: &str) -> Result<()> {
+    let output = Command::new("git")
+        .args(["checkout", branch])
+        .current_dir(workdir)
+        .output()
+        .with_context(|| format!("Failed to run git checkout {}", branch))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!("git checkout {} failed: {}", branch, stderr);
+    }
+
+    Ok(())
+}
+
+pub fn local_branch_exists_in(workdir: &Path, branch: &str) -> bool {
+    let local_ref = format!("refs/heads/{}", branch);
+    Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &local_ref])
+        .current_dir(workdir)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
-struct WorktreeInfo {
-    path: PathBuf,
-    branch: Option<String>,
+pub struct WorktreeInfo {
+    /// Short display name: "main" for the main worktree, last path segment for others
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// True for the first entry (main worktree, not a linked worktree)
+    pub is_main: bool,
+    /// True if this worktree's path matches the current working directory
+    pub is_current: bool,
+    /// True when git marks the worktree as locked
+    pub is_locked: bool,
+    /// Optional lock reason from `git worktree list --porcelain`
+    pub lock_reason: Option<String>,
+    /// True when git marks the worktree as prunable/stale
+    pub is_prunable: bool,
+    /// Optional prune reason from `git worktree list --porcelain`
+    pub prunable_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +65,13 @@ impl GitRepo {
     /// Open the repository at the current directory or any parent
     pub fn open() -> Result<Self> {
         let repo = Repository::discover(".").context("Not in a git repository")?;
+        Ok(Self { repo })
+    }
+
+    /// Open the repository from a known repository path without rediscovering the cwd.
+    pub fn open_from_path(path: &Path) -> Result<Self> {
+        let repo = Repository::open(path)
+            .with_context(|| format!("Failed to open git repository at '{}'", path.display()))?;
         Ok(Self { repo })
     }
 
@@ -110,6 +158,21 @@ impl GitRepo {
         Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
 
+    /// Count tracked files in the given worktree path.
+    pub fn tracked_file_count_at(&self, cwd: &Path) -> Result<usize> {
+        let output = self.run_git(cwd, &["ls-files", "-z"])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git ls-files failed in '{}': {}", cwd.display(), stderr);
+        }
+
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .count())
+    }
+
     pub(crate) fn stash_push_at(&self, cwd: &Path) -> Result<bool> {
         let output = self.run_git(cwd, &["stash", "push", "-u", "-m", "stax auto-stash"])?;
         if !output.status.success() {
@@ -133,35 +196,72 @@ impl GitRepo {
         Ok(())
     }
 
-    fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
+    pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
         let output = self.run_git(self.workdir()?, &["worktree", "list", "--porcelain"])?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             anyhow::bail!("git worktree list failed: {}", stderr);
         }
 
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let cwd_normalized = Self::normalize_path(&cwd);
+
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut worktrees = Vec::new();
+        let mut raw_entries: Vec<(
+            PathBuf,
+            Option<String>,
+            bool,
+            Option<String>,
+            bool,
+            Option<String>,
+        )> = Vec::new();
         let mut current_path: Option<PathBuf> = None;
         let mut current_branch: Option<String> = None;
+        let mut current_locked = false;
+        let mut current_lock_reason: Option<String> = None;
+        let mut current_prunable = false;
+        let mut current_prunable_reason: Option<String> = None;
 
-        let mut flush_entry = |path: &mut Option<PathBuf>, branch: &mut Option<String>| {
+        let mut flush_entry = |path: &mut Option<PathBuf>,
+                               branch: &mut Option<String>,
+                               locked: &mut bool,
+                               lock_reason: &mut Option<String>,
+                               prunable: &mut bool,
+                               prunable_reason: &mut Option<String>| {
             if let Some(p) = path.take() {
-                worktrees.push(WorktreeInfo {
-                    path: Self::normalize_path(&p),
-                    branch: branch.take(),
-                });
+                raw_entries.push((
+                    Self::normalize_path(&p),
+                    branch.take(),
+                    std::mem::take(locked),
+                    lock_reason.take(),
+                    std::mem::take(prunable),
+                    prunable_reason.take(),
+                ));
             }
         };
 
         for line in stdout.lines() {
             if line.is_empty() {
-                flush_entry(&mut current_path, &mut current_branch);
+                flush_entry(
+                    &mut current_path,
+                    &mut current_branch,
+                    &mut current_locked,
+                    &mut current_lock_reason,
+                    &mut current_prunable,
+                    &mut current_prunable_reason,
+                );
                 continue;
             }
 
             if let Some(path) = line.strip_prefix("worktree ") {
-                flush_entry(&mut current_path, &mut current_branch);
+                flush_entry(
+                    &mut current_path,
+                    &mut current_branch,
+                    &mut current_locked,
+                    &mut current_lock_reason,
+                    &mut current_prunable,
+                    &mut current_prunable_reason,
+                );
                 current_path = Some(PathBuf::from(path.trim()));
                 continue;
             }
@@ -173,11 +273,145 @@ impl GitRepo {
                     .unwrap_or(branch.trim())
                     .to_string();
                 current_branch = Some(branch);
+                continue;
+            }
+
+            if let Some(reason) = line.strip_prefix("locked") {
+                current_locked = true;
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    current_lock_reason = Some(reason.to_string());
+                }
+                continue;
+            }
+
+            if let Some(reason) = line.strip_prefix("prunable") {
+                current_prunable = true;
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    current_prunable_reason = Some(reason.to_string());
+                }
             }
         }
 
-        flush_entry(&mut current_path, &mut current_branch);
+        flush_entry(
+            &mut current_path,
+            &mut current_branch,
+            &mut current_locked,
+            &mut current_lock_reason,
+            &mut current_prunable,
+            &mut current_prunable_reason,
+        );
+
+        let worktrees = raw_entries
+            .into_iter()
+            .enumerate()
+            .map(
+                |(idx, (path, branch, is_locked, lock_reason, is_prunable, prunable_reason))| {
+                    let is_main = idx == 0;
+                    let is_current = path == cwd_normalized;
+                    let name = if is_main {
+                        "main".to_string()
+                    } else {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    };
+                    WorktreeInfo {
+                        name,
+                        path,
+                        branch,
+                        is_main,
+                        is_current,
+                        is_locked,
+                        lock_reason,
+                        is_prunable,
+                        prunable_reason,
+                    }
+                },
+            )
+            .collect();
+
         Ok(worktrees)
+    }
+
+    /// Return the absolute path to the main repo's working directory.
+    /// Works correctly even when called from inside a linked worktree.
+    pub fn main_repo_workdir(&self) -> Result<PathBuf> {
+        let worktrees = self.list_worktrees()?;
+        worktrees
+            .into_iter()
+            .next()
+            .map(|wt| wt.path)
+            .context("git worktree list returned no entries")
+    }
+
+    /// Create a new linked worktree at `path` for an existing `branch`.
+    pub fn worktree_create(&self, branch: &str, path: &Path) -> Result<()> {
+        let main_dir = self.main_repo_workdir()?;
+        let output = self.run_git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                path.to_str().context("Non-UTF-8 worktree path")?,
+                branch,
+            ],
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git worktree add failed: {}", stderr);
+        }
+        Ok(())
+    }
+
+    /// Create a new linked worktree at `path` with a brand-new `branch` stacked on `base`.
+    pub fn worktree_create_new_branch(&self, branch: &str, path: &Path, base: &str) -> Result<()> {
+        let main_dir = self.main_repo_workdir()?;
+        let output = self.run_git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_str().context("Non-UTF-8 worktree path")?,
+                base,
+            ],
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git worktree add -b failed: {}", stderr);
+        }
+        Ok(())
+    }
+
+    /// Remove a linked worktree by path.
+    pub fn worktree_remove(&self, path: &Path, force: bool) -> Result<()> {
+        let main_dir = self.main_repo_workdir()?;
+        let path_str = path.to_str().context("Non-UTF-8 worktree path")?;
+        let args: Vec<&str> = if force {
+            vec!["worktree", "remove", "--force", path_str]
+        } else {
+            vec!["worktree", "remove", path_str]
+        };
+        let output = self.run_git(&main_dir, &args)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git worktree remove failed: {}", stderr);
+        }
+        Ok(())
+    }
+
+    /// Run `git worktree prune` from the main worktree.
+    pub fn worktree_prune(&self) -> Result<()> {
+        let main_dir = self.main_repo_workdir()?;
+        let output = self.run_git(&main_dir, &["worktree", "prune"])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git worktree prune failed: {}", stderr);
+        }
+        Ok(())
     }
 
     pub fn branch_worktree_path(&self, branch: &str) -> Result<Option<PathBuf>> {
@@ -348,8 +582,14 @@ impl GitRepo {
         Ok(())
     }
 
-    fn rebase_in_path(&self, cwd: &Path, onto: &str) -> Result<RebaseResult> {
-        let output = self.run_git(cwd, &["rebase", onto])?;
+    /// Fetch a remote and return whether the fetch succeeded.
+    pub fn fetch_remote(&self, remote: &str) -> Result<bool> {
+        let output = self.run_git(self.workdir()?, &["fetch", remote])?;
+        Ok(output.status.success())
+    }
+
+    fn rebase_with_args_in_path(&self, cwd: &Path, args: &[&str]) -> Result<RebaseResult> {
+        let output = self.run_git(cwd, args)?;
         if output.status.success() {
             return Ok(RebaseResult::Success);
         }
@@ -360,40 +600,38 @@ impl GitRepo {
 
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         anyhow::bail!(
-            "git rebase {} failed in '{}': {}",
-            onto,
+            "git {} failed in '{}': {}",
+            args.join(" "),
             cwd.display(),
             stderr
         );
     }
 
-    /// Rebase current branch onto target
-    #[allow(dead_code)] // Kept for compatibility with existing APIs and future command flows
-    pub fn rebase(&self, onto: &str) -> Result<RebaseResult> {
-        self.rebase_in_path(self.workdir()?, onto)
+    fn rebase_in_path(&self, cwd: &Path, onto: &str) -> Result<RebaseResult> {
+        self.rebase_with_args_in_path(cwd, &["rebase", onto])
     }
 
-    /// Rebase the target branch onto another branch, using the branch's owning worktree.
-    /// If the target branch is not checked out in any worktree, it falls back to current workdir.
-    pub fn rebase_branch_onto(
+    fn rebase_onto_upstream_in_path(
         &self,
-        branch: &str,
+        cwd: &Path,
         onto: &str,
-        auto_stash_pop: bool,
+        upstream: &str,
     ) -> Result<RebaseResult> {
+        self.rebase_with_args_in_path(cwd, &["rebase", "--onto", onto, upstream])
+    }
+
+    fn prepare_branch_rebase_context(&self, branch: &str) -> Result<(PathBuf, PathBuf)> {
         let current_workdir = Self::normalize_path(self.workdir()?);
         let target_workdir = self
             .branch_worktree_path(branch)?
             .unwrap_or_else(|| current_workdir.clone());
         let target_workdir = Self::normalize_path(&target_workdir);
 
-        // If rebasing in the current worktree and we're not already on target, checkout first.
         if target_workdir == current_workdir {
             if self.current_branch()? != branch {
                 self.checkout(branch)?;
             }
         } else {
-            // Validate that the expected branch is actually checked out in that worktree.
             let current_in_target = self.current_branch_in_path(&target_workdir)?;
             if current_in_target != branch {
                 anyhow::bail!(
@@ -404,6 +642,188 @@ impl GitRepo {
                 );
             }
         }
+
+        Ok((current_workdir, target_workdir))
+    }
+
+    fn run_patch_id_from_input(&self, cwd: &Path, input: &[u8]) -> Result<Vec<String>> {
+        let mut patch_id = Command::new("git")
+            .args(["patch-id", "--stable"])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("Failed to run git patch-id --stable")?;
+
+        // Write stdin on a background thread to avoid a deadlock: git patch-id
+        // buffers output as it reads input. If its stdout pipe fills up before
+        // we start reading stdout, both processes stall (git patch-id can't
+        // write, so it stops reading, so write_all blocks forever). Spawning a
+        // writer thread lets us drain stdout on the main thread concurrently.
+        let input = input.to_vec();
+        let mut stdin = patch_id.stdin.take().context("Failed to open stdin")?;
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            stdin.write_all(&input)?;
+            // Drop stdin here so git patch-id sees EOF and flushes output.
+            Ok(())
+        });
+
+        let output = patch_id
+            .wait_with_output()
+            .context("Failed to read git patch-id output")?;
+
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("stdin writer thread panicked"))?
+            .context("Failed to write to git patch-id stdin")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git patch-id --stable failed: {}", stderr);
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    fn rev_list_reverse_range(&self, cwd: &Path, range: &str) -> Result<Vec<String>> {
+        let output = self.run_git(cwd, &["rev-list", "--reverse", "--no-merges", range])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!(
+                "git rev-list --reverse --no-merges {} failed: {}",
+                range,
+                stderr
+            );
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    fn patch_ids_for_range(&self, cwd: &Path, range: &str) -> Result<HashSet<String>> {
+        let output = self.run_git(cwd, &["log", "--format=%H", "-p", "--no-merges", range])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!(
+                "git log --format=%H -p --no-merges {} failed: {}",
+                range,
+                stderr
+            );
+        }
+
+        Ok(self
+            .run_patch_id_from_input(cwd, &output.stdout)?
+            .into_iter()
+            .collect())
+    }
+
+    fn patch_id_for_commit(&self, cwd: &Path, commit: &str) -> Result<Option<String>> {
+        let output = self.run_git(
+            cwd,
+            &[
+                "show",
+                "--no-color",
+                "--pretty=format:",
+                "--no-ext-diff",
+                commit,
+            ],
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git show {} failed: {}", commit, stderr);
+        }
+
+        Ok(self
+            .run_patch_id_from_input(cwd, &output.stdout)?
+            .into_iter()
+            .next())
+    }
+
+    fn infer_patch_id_upstream(
+        &self,
+        cwd: &Path,
+        branch: &str,
+        onto: &str,
+        fallback_upstream: &str,
+    ) -> Result<Option<String>> {
+        if fallback_upstream.trim().is_empty() {
+            return Ok(None);
+        }
+
+        if !self.is_ancestor(fallback_upstream, branch)? {
+            return Ok(None);
+        }
+
+        let branch_range = format!("{}..{}", fallback_upstream, branch);
+        let branch_commits = self.rev_list_reverse_range(cwd, &branch_range)?;
+        if branch_commits.len() < 2 {
+            return Ok(None);
+        }
+
+        let merge_base = match self.merge_base_refs(onto, branch) {
+            Ok(base) => base,
+            Err(_) => return Ok(None),
+        };
+        let onto_range = format!("{}..{}", merge_base, onto);
+        let onto_patch_ids = self.patch_ids_for_range(cwd, &onto_range)?;
+        if onto_patch_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let mut integrated_prefix = 0usize;
+        for commit in &branch_commits {
+            let Some(patch_id) = self.patch_id_for_commit(cwd, commit)? else {
+                break;
+            };
+            if onto_patch_ids.contains(&patch_id) {
+                integrated_prefix += 1;
+            } else {
+                break;
+            }
+        }
+
+        if integrated_prefix == 0 || integrated_prefix >= branch_commits.len() {
+            return Ok(None);
+        }
+
+        Ok(Some(branch_commits[integrated_prefix - 1].clone()))
+    }
+
+    /// Infer a precise upstream marker for `git rebase --onto` based on patch-id provenance.
+    #[allow(dead_code)] // Exposed for tests and future diagnostics surfaces.
+    pub fn infer_rebase_upstream_by_patch_id(
+        &self,
+        branch: &str,
+        onto: &str,
+        fallback_upstream: &str,
+    ) -> Result<String> {
+        let workdir = self.workdir()?;
+        Ok(self
+            .infer_patch_id_upstream(workdir, branch, onto, fallback_upstream)?
+            .unwrap_or_else(|| fallback_upstream.to_string()))
+    }
+
+    /// Rebase a branch onto `onto` while preserving provenance from `fallback_upstream`.
+    ///
+    /// If patch-id analysis identifies a prefix already integrated into `onto`, this uses
+    /// `git rebase --onto <onto> <adjusted-upstream>` to replay only novel commits.
+    pub fn rebase_branch_onto_with_provenance(
+        &self,
+        branch: &str,
+        onto: &str,
+        fallback_upstream: &str,
+        auto_stash_pop: bool,
+    ) -> Result<RebaseResult> {
+        let (_current_workdir, target_workdir) = self.prepare_branch_rebase_context(branch)?;
 
         let mut stashed = false;
         if self.is_dirty_at(&target_workdir)? {
@@ -418,14 +838,40 @@ Use --auto-stash-pop or stash/commit changes first.",
             stashed = self.stash_push_at(&target_workdir)?;
         }
 
-        let result = match self.rebase_in_path(&target_workdir, onto).with_context(|| {
-            format!(
-                "Failed to rebase '{}' onto '{}' in '{}'",
-                branch,
-                onto,
-                target_workdir.display()
-            )
-        }) {
+        let can_use_fallback_upstream = !fallback_upstream.trim().is_empty()
+            && self.is_ancestor(fallback_upstream, branch).unwrap_or(false);
+        let inferred_upstream = self
+            .infer_patch_id_upstream(&target_workdir, branch, onto, fallback_upstream)
+            .unwrap_or(None);
+        let upstream_for_rebase = if can_use_fallback_upstream {
+            Some(inferred_upstream.unwrap_or_else(|| fallback_upstream.to_string()))
+        } else {
+            None
+        };
+
+        let rebase_result = if let Some(upstream) = upstream_for_rebase.as_deref() {
+            self.rebase_onto_upstream_in_path(&target_workdir, onto, upstream)
+                .with_context(|| {
+                    format!(
+                        "Failed to rebase '{}' onto '{}' with upstream '{}' in '{}'",
+                        branch,
+                        onto,
+                        upstream,
+                        target_workdir.display()
+                    )
+                })
+        } else {
+            self.rebase_in_path(&target_workdir, onto).with_context(|| {
+                format!(
+                    "Failed to rebase '{}' onto '{}' in '{}'",
+                    branch,
+                    onto,
+                    target_workdir.display()
+                )
+            })
+        };
+
+        let result = match rebase_result {
             Ok(result) => result,
             Err(err) => {
                 if stashed {
@@ -451,6 +897,23 @@ Use --auto-stash-pop or stash/commit changes first.",
         Ok(result)
     }
 
+    /// Rebase current branch onto target
+    #[allow(dead_code)] // Kept for compatibility with existing APIs and future command flows
+    pub fn rebase(&self, onto: &str) -> Result<RebaseResult> {
+        self.rebase_in_path(self.workdir()?, onto)
+    }
+
+    /// Rebase the target branch onto another branch, using the branch's owning worktree.
+    /// If the target branch is not checked out in any worktree, it falls back to current workdir.
+    pub fn rebase_branch_onto(
+        &self,
+        branch: &str,
+        onto: &str,
+        auto_stash_pop: bool,
+    ) -> Result<RebaseResult> {
+        self.rebase_branch_onto_with_provenance(branch, onto, "", auto_stash_pop)
+    }
+
     /// Continue a rebase after resolving conflicts
     pub fn rebase_continue(&self) -> Result<RebaseResult> {
         let status = Command::new("git")
@@ -472,6 +935,27 @@ Use --auto-stash-pop or stash/commit changes first.",
     /// Check if a rebase is in progress
     pub fn rebase_in_progress(&self) -> Result<bool> {
         self.rebase_in_progress_at(self.workdir()?)
+    }
+
+    /// Check whether a rebase is in progress inside the given worktree path.
+    pub fn rebase_in_progress_in(&self, cwd: &Path) -> Result<bool> {
+        self.rebase_in_progress_at(cwd)
+    }
+
+    /// Check whether a merge is in progress inside the given worktree path.
+    pub fn merge_in_progress_in(&self, cwd: &Path) -> Result<bool> {
+        let git_dir = self.git_dir_in_path(cwd)?;
+        Ok(git_dir.join("MERGE_HEAD").exists())
+    }
+
+    /// Check whether the given worktree path currently has unresolved conflicts.
+    pub fn has_conflicts_in(&self, cwd: &Path) -> Result<bool> {
+        let output = self.run_git(cwd, &["diff", "--name-only", "--diff-filter=U"])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git diff --name-only --diff-filter=U failed: {}", stderr);
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
 
     /// Create a new branch at HEAD
@@ -522,6 +1006,25 @@ Use --auto-stash-pop or stash/commit changes first.",
         Ok(base.to_string())
     }
 
+    /// Find merge-base commit between any two refs (branch names, remote refs, or SHAs).
+    pub fn merge_base_refs(&self, left: &str, right: &str) -> Result<String> {
+        let left_oid = self.resolve_to_oid(left)?;
+        let right_oid = self.resolve_to_oid(right)?;
+        Ok(self.repo.merge_base(left_oid, right_oid)?.to_string())
+    }
+
+    /// Check whether `ancestor` is an ancestor of `descendant`.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let ancestor_oid = self.resolve_to_oid(ancestor)?;
+        let descendant_oid = self.resolve_to_oid(descendant)?;
+        if ancestor_oid == descendant_oid {
+            return Ok(true);
+        }
+        Ok(self
+            .repo
+            .graph_descendant_of(descendant_oid, ancestor_oid)?)
+    }
+
     /// Delete a branch
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
         let mut branch = self.repo.find_branch(name, BranchType::Local)?;
@@ -564,6 +1067,22 @@ Use --auto-stash-pop or stash/commit changes first.",
             branch.delete()?;
         }
         Ok(())
+    }
+
+    /// Read an optional user-defined worktree marker for a branch from git config.
+    pub fn worktree_marker(&self, branch: &str) -> Option<String> {
+        let key = format!(
+            "stax.worktree-marker.{}",
+            branch
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+        );
+        self.repo
+            .config()
+            .ok()
+            .and_then(|cfg| cfg.get_string(&key).ok())
+            .filter(|value| !value.trim().is_empty())
     }
 
     /// Get underlying repository (for advanced operations)
@@ -676,6 +1195,63 @@ Use --auto-stash-pop or stash/commit changes first.",
             == branch_commit.id())
     }
 
+    /// Return true when two refs have no content diff.
+    /// Check whether a branch is merged-equivalent to trunk.
+    ///
+    /// Uses multiple strategies in order:
+    /// 1. Ancestor check (`git branch --merged`)
+    /// 2. Tree-level diff (`git diff --quiet`) — catches multi-commit squash merges
+    ///    when trunk hasn't diverged
+    /// 3. Patch-id provenance — catches single-commit squash/cherry-pick merges even
+    ///    after trunk has advanced with unrelated commits
+    pub fn is_branch_merged_equivalent_to_trunk(&self, branch: &str) -> Result<bool> {
+        if self.is_branch_merged(branch).unwrap_or(false) {
+            return Ok(true);
+        }
+
+        let trunk = self.trunk_branch()?;
+
+        // Tree-level diff: if the trees are identical the branch is fully merged,
+        // regardless of how many commits were squashed.
+        if self.refs_have_no_diff(&trunk, branch)? {
+            return Ok(true);
+        }
+
+        // Patch-id provenance: handles the case where trunk has advanced past the
+        // merge point with unrelated commits (tree diff would show false negatives).
+        let merge_base = match self.merge_base(&trunk, branch) {
+            Ok(base) => base,
+            Err(_) => return Ok(false),
+        };
+
+        let branch_range = format!("{}..{}", merge_base, branch);
+        let branch_patch_ids = self.patch_ids_for_range(self.workdir()?, &branch_range)?;
+        if branch_patch_ids.is_empty() {
+            return Ok(true);
+        }
+
+        let trunk_range = format!("{}..{}", merge_base, trunk);
+        let trunk_patch_ids = self.patch_ids_for_range(self.workdir()?, &trunk_range)?;
+        if trunk_patch_ids.is_empty() {
+            return Ok(false);
+        }
+
+        Ok(branch_patch_ids.is_subset(&trunk_patch_ids))
+    }
+
+    /// Return true when two refs have identical trees (no content diff).
+    fn refs_have_no_diff(&self, left: &str, right: &str) -> Result<bool> {
+        let output = self.run_git(self.workdir()?, &["diff", "--quiet", left, right])?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                anyhow::bail!("git diff --quiet {} {} failed: {}", left, right, stderr)
+            }
+        }
+    }
+
     /// Check if a branch has a remote tracking branch (origin/<branch>)
     pub fn has_remote(&self, branch: &str) -> bool {
         let remote_name = format!("origin/{}", branch);
@@ -758,7 +1334,10 @@ Use --auto-stash-pop or stash/commit changes first.",
             if branch == trunk || branch == current {
                 continue;
             }
-            if self.is_branch_merged(&branch).unwrap_or(false) {
+            if self
+                .is_branch_merged_equivalent_to_trunk(&branch)
+                .unwrap_or(false)
+            {
                 merged.push(branch);
             }
         }
@@ -822,6 +1401,27 @@ Use --auto-stash-pop or stash/commit changes first.",
         Ok(Vec::new())
     }
 
+    /// Predict conflicts for multiple branches before restacking.
+    /// Returns only branches that would have conflicts.
+    pub fn predict_restack_conflicts(
+        &self,
+        branches_with_parents: &[(String, String)],
+    ) -> Vec<ConflictPrediction> {
+        branches_with_parents
+            .iter()
+            .filter_map(
+                |(branch, parent)| match self.check_rebase_conflicts(branch, parent) {
+                    Ok(files) if !files.is_empty() => Some(ConflictPrediction {
+                        branch: branch.clone(),
+                        onto: parent.clone(),
+                        conflicting_files: files,
+                    }),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
     /// Get files modified in a branch compared to its parent
     #[allow(dead_code)] // Reserved for future conflict detection improvements
     pub fn files_modified(&self, branch: &str, parent: &str) -> Result<Vec<String>> {
@@ -876,6 +1476,80 @@ Use --auto-stash-pop or stash/commit changes first.",
         if !status.success() {
             anyhow::bail!("git rebase --abort failed");
         }
+        Ok(())
+    }
+
+    /// List files currently in an unmerged (conflicted) state.
+    pub fn conflicted_files(&self) -> Result<Vec<String>> {
+        let output = self.run_git(self.workdir()?, &["diff", "--name-only", "--diff-filter=U"])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("git diff --name-only --diff-filter=U failed: {}", stderr);
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    /// List paths currently modified, staged, unmerged, or untracked.
+    pub fn changed_files(&self) -> Result<Vec<String>> {
+        let output = self.run_git(
+            self.workdir()?,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!(
+                "git status --porcelain --untracked-files=all failed: {}",
+                stderr
+            );
+        }
+
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let mut path = line[3..].trim().to_string();
+            if path.is_empty() {
+                continue;
+            }
+
+            if let Some((_, new_path)) = path.rsplit_once(" -> ") {
+                path = new_path.to_string();
+            }
+
+            if seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+
+        Ok(files)
+    }
+
+    /// Stage an explicit list of files.
+    pub fn add_files(&self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let status = Command::new("git")
+            .arg("add")
+            .arg("--")
+            .args(paths)
+            .current_dir(self.workdir()?)
+            .status()
+            .context("Failed to run git add")?;
+
+        if !status.success() {
+            anyhow::bail!("git add failed");
+        }
+
         Ok(())
     }
 
@@ -971,6 +1645,14 @@ pub struct CommitInfo {
     pub message: String,
 }
 
+/// Predicted conflict for a single branch rebase
+#[derive(Debug, Clone)]
+pub struct ConflictPrediction {
+    pub branch: String,
+    pub onto: String,
+    pub conflicting_files: Vec<String>,
+}
+
 fn format_duration(seconds: i64) -> String {
     if seconds < 60 {
         "just now".to_string()
@@ -1007,6 +1689,22 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    fn run_git_stdout(path: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .expect("failed to run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     #[test]
@@ -1056,6 +1754,27 @@ mod tests {
     }
 
     #[test]
+    fn test_open_from_path_opens_repo_from_git_dir() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path();
+
+        run_git(path, &["init", "-b", "main"]);
+        run_git(path, &["config", "user.email", "test@example.com"]);
+        run_git(path, &["config", "user.name", "Test User"]);
+
+        fs::write(path.join("README.md"), "base\n").expect("write readme");
+        run_git(path, &["add", "README.md"]);
+        run_git(path, &["commit", "-m", "Initial commit"]);
+
+        let repo = GitRepo::open_from_path(&path.join(".git")).expect("open repo from git dir");
+        assert_eq!(
+            std::fs::canonicalize(repo.workdir().expect("repo workdir"))
+                .expect("canonical workdir"),
+            std::fs::canonicalize(path).expect("canonical temp repo path")
+        );
+    }
+
+    #[test]
     fn test_commit_info_clone() {
         let commit = CommitInfo {
             short_hash: "abc123".to_string(),
@@ -1075,6 +1794,52 @@ mod tests {
         let debug_str = format!("{:?}", commit);
         assert!(debug_str.contains("abc123"));
         assert!(debug_str.contains("Test commit"));
+    }
+
+    #[test]
+    fn test_rebase_branch_onto_with_provenance_replays_only_novel_commits() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path();
+
+        run_git(path, &["init", "-b", "main"]);
+        run_git(path, &["config", "user.email", "test@example.com"]);
+        run_git(path, &["config", "user.name", "Test User"]);
+
+        fs::write(path.join("README.md"), "base\n").expect("write readme");
+        run_git(path, &["add", "README.md"]);
+        run_git(path, &["commit", "-m", "Initial commit"]);
+        let base_sha = run_git_stdout(path, &["rev-parse", "HEAD"]);
+
+        run_git(path, &["checkout", "-b", "feature"]);
+        fs::write(path.join("a1.txt"), "A1\n").expect("write a1");
+        run_git(path, &["add", "a1.txt"]);
+        run_git(path, &["commit", "-m", "A1"]);
+        let a1_sha = run_git_stdout(path, &["rev-parse", "HEAD"]);
+
+        fs::write(path.join("a2.txt"), "A2\n").expect("write a2");
+        run_git(path, &["add", "a2.txt"]);
+        run_git(path, &["commit", "-m", "A2"]);
+        let a2_sha = run_git_stdout(path, &["rev-parse", "HEAD"]);
+
+        fs::write(path.join("b.txt"), "B\n").expect("write b");
+        run_git(path, &["add", "b.txt"]);
+        run_git(path, &["commit", "-m", "B"]);
+
+        run_git(path, &["checkout", "main"]);
+        run_git(path, &["cherry-pick", &a1_sha]);
+        run_git(path, &["cherry-pick", &a2_sha]);
+
+        let repo = GitRepo {
+            repo: Repository::open(path).expect("open repo"),
+        };
+
+        let result = repo
+            .rebase_branch_onto_with_provenance("feature", "main", &base_sha, false)
+            .expect("rebase with provenance");
+        assert_eq!(result, RebaseResult::Success);
+
+        let unique_count = run_git_stdout(path, &["rev-list", "--count", "main..feature"]);
+        assert_eq!(unique_count, "1");
     }
 
     #[test]

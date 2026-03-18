@@ -1,6 +1,6 @@
 [package]
 name = "stax"
-version = "0.18.0"
+version = "0.31.0"
 edition = "2021"
 default-run = "stax"
 description = "Fast stacked Git branches and PRs"
@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "st"
-path = "src/main.rs"
+path = "src/bin/st.rs"
 
 [dependencies]
 # CLI
@@ -39,6 +39,7 @@ serde_json = "1"
 dialoguer = { version = "0.12", features = ["fuzzy-select", "editor"] }
 console = "0.16"
 colored = "3"
+indicatif = "0.17"
 ratatui = "0.29"
 crossterm = "0.28"
 termimad = "0.31"
@@ -63,8 +64,11 @@ chrono = "0.4"
 # Update checking
 update-informer = "1"
 
+# Temp files
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -55,10 +55,73 @@ fn test_default_config() {
     assert_eq!(config.branch.replacement, "-");
     assert_eq!(config.remote.name, "origin");
     assert_eq!(config.remote.base_url, "https://github.com");
+    assert_eq!(config.submit.stack_links, StackLinksMode::Comment);
     assert!(config.ui.tips);
     assert!(config.auth.use_gh_cli);
     assert!(!config.auth.allow_github_token_env);
     assert!(config.auth.gh_hostname.is_none());
+}
+
+#[test]
+fn test_submit_stack_links_round_trip() {
+    let config: Config = toml::from_str(
+        r#"
+[submit]
+stack_links = "both"
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(config.submit.stack_links, StackLinksMode::Both);
+
+    let encoded = toml::to_string(&config).unwrap();
+    assert!(encoded.contains("stack_links = \"both\""));
+}
+
+#[test]
+fn test_submit_stack_links_defaults_to_comment_when_missing() {
+    let config: Config = toml::from_str(
+        r#"
+[remote]
+name = "origin"
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(config.submit.stack_links, StackLinksMode::Comment);
+}
+
+#[test]
+fn test_submit_stack_links_rejects_unknown_value() {
+    let err = toml::from_str::<Config>(
+        r#"
+[submit]
+stack_links = "weird"
+"#,
+    )
+    .unwrap_err();
+
+    assert!(err.to_string().contains("unknown variant"));
+}
+
+#[test]
+fn test_clear_ai_defaults_clears_agent_and_model() {
+    let mut config = Config::default();
+    config.ai.agent = Some("codex".to_string());
+    config.ai.model = Some("gpt-5.3-codex".to_string());
+
+    assert!(config.clear_ai_defaults());
+    assert_eq!(config.ai.agent, None);
+    assert_eq!(config.ai.model, None);
+}
+
+#[test]
+fn test_clear_ai_defaults_reports_noop_when_unset() {
+    let mut config = Config::default();
+
+    assert!(!config.clear_ai_defaults());
+    assert_eq!(config.ai.agent, None);
+    assert_eq!(config.ai.model, None);
 }
 
 #[test]

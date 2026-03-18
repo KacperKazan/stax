@@ -1,9 +1,14 @@
 use crate::commands::ci::{fetch_ci_statuses, record_ci_history};
+use crate::commands::merge_rebase::{
+    fetch_remote_for_descendant_rebase, rebase_descendant_onto_parent_with_provenance,
+    rebase_descendant_onto_remote_trunk_with_provenance,
+};
 use crate::config::Config;
-use crate::engine::{BranchMetadata, Stack};
-use crate::git::GitRepo;
+use crate::engine::Stack;
+use crate::git::{GitRepo, RebaseResult};
 use crate::github::pr::{CiStatus, MergeMethod, PrMergeStatus};
 use crate::github::GitHubClient;
+use crate::progress::LiveTimer;
 use crate::remote::RemoteInfo;
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -40,6 +45,7 @@ pub fn run(
     no_delete: bool,
     no_wait: bool,
     timeout_mins: u64,
+    no_sync: bool,
     yes: bool,
     quiet: bool,
 ) -> Result<()> {
@@ -129,10 +135,7 @@ pub fn run(
         anyhow::anyhow!("Failed to connect to GitHub. Check your token and remote configuration.")
     })?;
 
-    if !quiet {
-        print!("Fetching PR status... ");
-        std::io::stdout().flush().ok();
-    }
+    let fetch_status_timer = LiveTimer::maybe_new(!quiet, "Fetching PR status...");
 
     // Fetch status for branches to merge
     for branch_info in &mut scope.to_merge {
@@ -151,8 +154,8 @@ pub fn run(
         }
     }
 
+    LiveTimer::maybe_finish_ok(fetch_status_timer, "done");
     if !quiet {
-        println!("{}", "done".green());
         println!();
     }
 
@@ -210,6 +213,7 @@ pub fn run(
     for (idx, branch_info) in scope.to_merge.iter().enumerate() {
         let pr_number = branch_info.pr_number.unwrap();
         let position = idx + 1;
+        let next_branch = scope.to_merge.get(idx + 1);
 
         if !quiet {
             println!();
@@ -229,158 +233,134 @@ pub fn run(
                 println!("      {} Already merged", "✓".green());
             }
             merged_prs.push((branch_info.branch.clone(), pr_number));
-            continue;
-        }
-
-        // Wait for CI and approval if needed
-        if !no_wait {
-            match wait_for_pr_ready(&rt, &client, pr_number, timeout, quiet)? {
-                WaitResult::Ready => {}
-                WaitResult::Failed(reason) => {
-                    failed_pr = Some((branch_info.branch.clone(), pr_number, reason));
-                    break;
+        } else {
+            // Wait for CI and approval if needed
+            if !no_wait {
+                match wait_for_pr_ready(&rt, &client, pr_number, timeout, quiet)? {
+                    WaitResult::Ready => {}
+                    WaitResult::Failed(reason) => {
+                        failed_pr = Some((branch_info.branch.clone(), pr_number, reason));
+                        break;
+                    }
+                    WaitResult::Timeout => {
+                        failed_pr = Some((
+                            branch_info.branch.clone(),
+                            pr_number,
+                            "Timeout waiting for CI".to_string(),
+                        ));
+                        break;
+                    }
                 }
-                WaitResult::Timeout => {
+            } else {
+                // Check if ready without waiting
+                let status = rt.block_on(async { client.get_pr_merge_status(pr_number).await })?;
+                if !status.is_ready() {
                     failed_pr = Some((
                         branch_info.branch.clone(),
                         pr_number,
-                        "Timeout waiting for CI".to_string(),
+                        format!("PR not ready: {}", status.status_text()),
                     ));
                     break;
                 }
             }
-        } else {
-            // Check if ready without waiting
-            let status = rt.block_on(async { client.get_pr_merge_status(pr_number).await })?;
-            if !status.is_ready() {
-                failed_pr = Some((
-                    branch_info.branch.clone(),
-                    pr_number,
-                    format!("PR not ready: {}", status.status_text()),
-                ));
-                break;
-            }
-        }
 
-        // Merge the PR
-        if !quiet {
-            print!("      {} Merging ({})... ", "↻".cyan(), method.as_str());
-            std::io::stdout().flush().ok();
-        }
+            if let Some(next_branch) = next_branch {
+                let next_pr = next_branch.pr_number.unwrap();
+                let update_base_timer = LiveTimer::maybe_new(
+                    !quiet,
+                    &format!(
+                        "Retargeting #{} to {} before merge...",
+                        next_pr, scope.trunk
+                    ),
+                );
 
-        match rt.block_on(async { client.merge_pr(pr_number, method, None, None).await }) {
-            Ok(()) => {
-                if !quiet {
-                    println!("{}", "done".green());
+                match rt.block_on(async { client.update_pr_base(next_pr, &scope.trunk).await }) {
+                    Ok(()) => {
+                        LiveTimer::maybe_finish_ok(update_base_timer, "done");
+                    }
+                    Err(e) => {
+                        LiveTimer::maybe_finish_err(update_base_timer, "failed");
+                        failed_pr = Some((
+                            branch_info.branch.clone(),
+                            pr_number,
+                            format!("Failed to retarget dependent PR #{}: {}", next_pr, e),
+                        ));
+                        break;
+                    }
                 }
-                merged_prs.push((branch_info.branch.clone(), pr_number));
-
-                // Record CI history for the merged branch
-                record_ci_history_for_branch(&repo, &rt, &client, &stack, &branch_info.branch);
             }
-            Err(e) => {
-                if !quiet {
-                    println!("{}", "failed".red());
+
+            // Merge the PR
+            let merge_timer =
+                LiveTimer::maybe_new(!quiet, &format!("Merging ({})...", method.as_str()));
+
+            match rt.block_on(async { client.merge_pr(pr_number, method, None, None).await }) {
+                Ok(()) => {
+                    LiveTimer::maybe_finish_ok(merge_timer, "done");
+                    merged_prs.push((branch_info.branch.clone(), pr_number));
+
+                    // Record CI history for the merged branch
+                    record_ci_history_for_branch(&repo, &rt, &client, &stack, &branch_info.branch);
                 }
-                failed_pr = Some((branch_info.branch.clone(), pr_number, e.to_string()));
-                break;
+                Err(e) => {
+                    LiveTimer::maybe_finish_err(merge_timer, "failed");
+                    failed_pr = Some((branch_info.branch.clone(), pr_number, e.to_string()));
+                    break;
+                }
             }
         }
 
-        // If there are more PRs, rebase and update the next one
-        if idx + 1 < total {
-            let next_branch = &scope.to_merge[idx + 1];
+        // If there are more PRs, rebase the next one onto trunk.
+        if let Some(next_branch) = next_branch {
             let next_pr = next_branch.pr_number.unwrap();
 
             // Fetch latest from remote
-            if !quiet {
-                print!("      {} Fetching latest... ", "↻".cyan());
-                std::io::stdout().flush().ok();
-            }
-
-            let fetch_output = Command::new("git")
-                .args(["fetch", &remote_info.name])
-                .current_dir(repo.workdir()?)
-                .output()
-                .context("Failed to fetch")?;
-
-            if !fetch_output.status.success() {
-                if !quiet {
-                    println!("{}", "warning".yellow());
-                }
-            } else if !quiet {
-                println!("{}", "done".green());
+            let fetch_timer = LiveTimer::maybe_new(!quiet, "Fetching latest...");
+            let fetch_ok = fetch_remote_for_descendant_rebase(&repo, &remote_info.name)?;
+            if !fetch_ok {
+                LiveTimer::maybe_finish_warn(fetch_timer, "warning");
+            } else {
+                LiveTimer::maybe_finish_ok(fetch_timer, "done");
             }
 
             // Rebase next branch onto trunk
-            if !quiet {
-                print!(
-                    "      {} Rebasing {} onto {}... ",
-                    "↻".cyan(),
-                    next_branch.branch,
-                    scope.trunk
-                );
-                std::io::stdout().flush().ok();
-            }
+            let rebase_timer = LiveTimer::maybe_new(
+                !quiet,
+                &format!("Rebasing {} onto {}...", next_branch.branch, scope.trunk),
+            );
 
             repo.checkout(&next_branch.branch)?;
 
-            let rebase_status = Command::new("git")
-                .args(["rebase", &format!("{}/{}", remote_info.name, scope.trunk)])
-                .current_dir(repo.workdir()?)
-                .output()
-                .context("Failed to rebase")?;
-
-            if !rebase_status.status.success() {
-                // Abort rebase on failure
-                let _ = Command::new("git")
-                    .args(["rebase", "--abort"])
-                    .current_dir(repo.workdir()?)
-                    .output();
-
-                if !quiet {
-                    println!("{}", "conflict".red());
+            let rebase_result = rebase_descendant_onto_remote_trunk_with_provenance(
+                &repo,
+                &next_branch.branch,
+                &scope.trunk,
+                &remote_info.name,
+            )?;
+            match rebase_result {
+                RebaseResult::Success => {
+                    LiveTimer::maybe_finish_ok(rebase_timer, "done");
                 }
-                failed_pr = Some((
-                    next_branch.branch.clone(),
-                    next_pr,
-                    "Rebase conflict".to_string(),
-                ));
-                break;
-            }
+                RebaseResult::Conflict => {
+                    // Abort rebase on conflict to preserve existing merge flow behavior.
+                    let _ = Command::new("git")
+                        .args(["rebase", "--abort"])
+                        .current_dir(repo.workdir()?)
+                        .output();
 
-            if !quiet {
-                println!("{}", "done".green());
-            }
-
-            // Update PR base to trunk
-            if !quiet {
-                print!(
-                    "      {} Updating PR base to {}... ",
-                    "↻".cyan(),
-                    scope.trunk
-                );
-                std::io::stdout().flush().ok();
-            }
-
-            match rt.block_on(async { client.update_pr_base(next_pr, &scope.trunk).await }) {
-                Ok(()) => {
-                    if !quiet {
-                        println!("{}", "done".green());
-                    }
-                }
-                Err(e) => {
-                    if !quiet {
-                        println!("{} {}", "warning:".yellow(), e);
-                    }
+                    LiveTimer::maybe_finish_err(rebase_timer, "conflict");
+                    failed_pr = Some((
+                        next_branch.branch.clone(),
+                        next_pr,
+                        "Rebase conflict".to_string(),
+                    ));
+                    break;
                 }
             }
 
             // Force push the rebased branch
-            if !quiet {
-                print!("      {} Pushing... ", "↻".cyan());
-                std::io::stdout().flush().ok();
-            }
+            let push_timer =
+                LiveTimer::maybe_new(!quiet, &format!("Pushing {}...", next_branch.branch));
 
             let push_status = Command::new("git")
                 .args(["push", "-f", &remote_info.name, &next_branch.branch])
@@ -389,9 +369,7 @@ pub fn run(
                 .context("Failed to push")?;
 
             if !push_status.status.success() {
-                if !quiet {
-                    println!("{}", "failed".red());
-                }
+                LiveTimer::maybe_finish_err(push_timer, "failed");
                 failed_pr = Some((
                     next_branch.branch.clone(),
                     next_pr,
@@ -400,70 +378,65 @@ pub fn run(
                 break;
             }
 
-            if !quiet {
-                println!("{}", "done".green());
-            }
-
-            // Update local metadata with the remote trunk commit (not local trunk,
-            // which may be stale). The rebase above used origin/<trunk>, so the
-            // metadata must match that actual rebase target.
-            if let Some(meta) = BranchMetadata::read(repo.inner(), &next_branch.branch)? {
-                let remote_trunk_ref = format!("{}/{}", remote_info.name, scope.trunk);
-                let trunk_commit = repo
-                    .resolve_ref(&remote_trunk_ref)
-                    .unwrap_or_else(|_| repo.branch_commit(&scope.trunk).unwrap_or_default());
-                let updated_meta = BranchMetadata {
-                    parent_branch_name: scope.trunk.clone(),
-                    parent_branch_revision: trunk_commit,
-                    ..meta
-                };
-                updated_meta.write(repo.inner(), &next_branch.branch)?;
-            }
+            LiveTimer::maybe_finish_ok(push_timer, "done");
         }
     }
 
-    // Rebase remaining branches onto trunk if any PRs were merged
+    // Rebase remaining branches while preserving their relative stack chain.
+    // First remaining branch is rebased onto trunk, then each subsequent branch
+    // is rebased onto the previous remaining branch.
     if !merged_prs.is_empty() && !scope.remaining.is_empty() && failed_pr.is_none() {
         if !quiet {
             println!();
             println!("{}", "Rebasing remaining stack branches...".dimmed());
         }
 
-        for remaining in &scope.remaining {
-            if !quiet {
-                print!("  {} {}... ", "↻".cyan(), remaining.branch);
-                std::io::stdout().flush().ok();
+        for (idx, remaining) in scope.remaining.iter().enumerate() {
+            let parent_branch = if idx == 0 {
+                scope.trunk.clone()
+            } else {
+                scope.remaining[idx - 1].branch.clone()
+            };
+            let parent_is_trunk = idx == 0;
+
+            let fetch_timer = LiveTimer::maybe_new(!quiet, "Fetching latest...");
+            let fetch_ok = fetch_remote_for_descendant_rebase(&repo, &remote_info.name)?;
+            if !fetch_ok {
+                LiveTimer::maybe_finish_warn(fetch_timer, "warning");
+            } else {
+                LiveTimer::maybe_finish_ok(fetch_timer, "done");
             }
 
+            let remaining_timer = LiveTimer::maybe_new(
+                !quiet,
+                &format!("Rebasing {} onto {}...", remaining.branch, parent_branch),
+            );
+
             repo.checkout(&remaining.branch)?;
+            let rebase_result = if parent_is_trunk {
+                rebase_descendant_onto_remote_trunk_with_provenance(
+                    &repo,
+                    &remaining.branch,
+                    &scope.trunk,
+                    &remote_info.name,
+                )
+            } else {
+                rebase_descendant_onto_parent_with_provenance(
+                    &repo,
+                    &remaining.branch,
+                    &parent_branch,
+                    &remote_info.name,
+                    false,
+                )
+            };
 
-            let rebase_result = Command::new("git")
-                .args(["rebase", &format!("{}/{}", remote_info.name, scope.trunk)])
-                .current_dir(repo.workdir()?)
-                .output();
-
-            if let Ok(output) = rebase_result {
-                if output.status.success() {
-                    // Update PR base
+            match rebase_result {
+                Ok(RebaseResult::Success) => {
+                    // Update PR base to the actual parent in the preserved chain.
                     if let Some(pr_num) = remaining.pr_number {
-                        let _ = rt
-                            .block_on(async { client.update_pr_base(pr_num, &scope.trunk).await });
-                    }
-
-                    // Update metadata with the remote trunk commit (not local trunk,
-                    // which may be stale). The rebase above used origin/<trunk>.
-                    if let Some(meta) = BranchMetadata::read(repo.inner(), &remaining.branch)? {
-                        let remote_trunk_ref = format!("{}/{}", remote_info.name, scope.trunk);
-                        let trunk_commit =
-                            repo.resolve_ref(&remote_trunk_ref).unwrap_or_else(|_| {
-                                repo.branch_commit(&scope.trunk).unwrap_or_default()
-                            });
-                        let updated_meta = BranchMetadata {
-                            parent_branch_name: scope.trunk.clone(),
-                            parent_branch_revision: trunk_commit,
-                            ..meta
-                        };
-                        updated_meta.write(repo.inner(), &remaining.branch)?;
+                        let _ = rt.block_on(async {
+                            client.update_pr_base(pr_num, &parent_branch).await
+                        });
                     }
 
                     // Push
@@ -472,20 +445,18 @@ pub fn run(
                         .current_dir(repo.workdir()?)
                         .output();
 
-                    if !quiet {
-                        println!("{}", "done".green());
-                    }
-                } else {
+                    LiveTimer::maybe_finish_ok(remaining_timer, "done");
+                }
+                Ok(RebaseResult::Conflict) => {
                     let _ = Command::new("git")
                         .args(["rebase", "--abort"])
                         .current_dir(repo.workdir()?)
                         .output();
-                    if !quiet {
-                        println!("{}", "conflict (skipped)".yellow());
-                    }
+                    LiveTimer::maybe_finish_warn(remaining_timer, "conflict (skipped)");
                 }
-            } else if !quiet {
-                println!("{}", "failed".red());
+                Err(_) => {
+                    LiveTimer::maybe_finish_err(remaining_timer, "failed");
+                }
             }
         }
     }
@@ -598,6 +569,43 @@ pub fn run(
                 "{}",
                 "Tip: Run 'stax merge' again to continue merging the rest of the stack.".dimmed()
             );
+        }
+
+        if !no_sync {
+            if !quiet {
+                println!();
+                println!("{}", "Running post-merge sync...".dimmed());
+            }
+
+            // Release merge-side handles before sync opens a fresh repo view.
+            drop(rt);
+            drop(client);
+            drop(repo);
+
+            if let Err(err) = crate::commands::sync::run(
+                false,      // restack
+                false,      // prune
+                !no_delete, // delete merged branches unless explicitly kept
+                false,      // delete upstream-gone branches
+                true,       // force
+                false,      // safe
+                false,      // continue
+                quiet, false, // verbose
+                false, // auto_stash_pop
+            ) {
+                if !quiet {
+                    println!();
+                    println!(
+                        "{} {}",
+                        "warning:".yellow().bold(),
+                        format!("post-merge sync failed: {}", err).yellow()
+                    );
+                    println!(
+                        "{}",
+                        "Run 'stax rs --force' manually to sync local state.".dimmed()
+                    );
+                }
+            }
         }
     }
 

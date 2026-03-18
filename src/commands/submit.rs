@@ -1,11 +1,15 @@
-use crate::config::Config;
+use crate::config::{Config, StackLinksMode};
 use crate::engine::{BranchMetadata, Stack};
 use crate::git::GitRepo;
-use crate::github::pr::{generate_stack_comment, PrInfoWithHead, StackPrInfo};
+use crate::github::pr::{
+    generate_stack_links_markdown, remove_stack_links_from_body, upsert_stack_links_in_body,
+    PrInfoWithHead, StackPrInfo,
+};
 use crate::github::pr_template::{discover_pr_templates, select_template_interactive};
 use crate::github::GitHubClient;
 use crate::ops::receipt::{OpKind, PlanSummary};
 use crate::ops::tx::{self, Transaction};
+use crate::progress::LiveTimer;
 use crate::remote::{self, RemoteInfo};
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -14,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitScope {
@@ -49,11 +54,37 @@ struct PrPlan {
     is_empty: bool,
 }
 
+#[derive(Default, Clone)]
+struct SubmitPhaseTimings {
+    planning: Duration,
+    open_pr_discovery: Duration,
+    pr_create_update: Duration,
+    stack_links: Duration,
+}
+
+const PR_TYPE_OPTIONS: [&str; 2] = ["Create as draft", "Publish immediately"];
+const PR_TYPE_DEFAULT_INDEX: usize = 0;
+
+fn resolve_is_draft_without_prompt(
+    draft_flag_set: bool,
+    draft: bool,
+    no_prompt: bool,
+) -> Option<bool> {
+    if draft_flag_set {
+        Some(draft)
+    } else if no_prompt {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     scope: SubmitScope,
     draft: bool,
     no_pr: bool,
+    no_fetch: bool,
     _force: bool, // kept for CLI compatibility
     yes: bool,
     no_prompt: bool,
@@ -61,16 +92,19 @@ pub fn run(
     labels: Vec<String>,
     assignees: Vec<String>,
     quiet: bool,
+    open: bool,
     verbose: bool,
     template: Option<String>,
     no_template: bool,
     edit: bool,
     ai_body: bool,
+    rerequest_review: bool,
 ) -> Result<()> {
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
     let stack = Stack::load(&repo)?;
     let config = Config::load()?;
+    let stack_links_mode = config.submit.stack_links;
     let _ = yes; // Used for future auto-confirm features
 
     // Track if --draft was explicitly passed (we'll ask interactively if not)
@@ -148,39 +182,61 @@ pub fn run(
     let repo_name = remote_info.repo.clone();
 
     // Fetch to ensure we have latest remote refs (non-fatal if it fails)
-    if !quiet {
-        print!("  Fetching from {}... ", remote_info.name);
-        std::io::Write::flush(&mut std::io::stdout()).ok();
-    }
-    match remote::fetch_remote(repo.workdir()?, &remote_info.name) {
-        Ok(()) => {
-            if !quiet {
-                println!("{}", "done".green());
+    let fetch_summary = if no_fetch {
+        if !quiet {
+            println!(
+                "  {} {}",
+                "Skipping fetch".yellow(),
+                "(--no-fetch)".dimmed()
+            );
+        }
+        "skipped (--no-fetch)".to_string()
+    } else {
+        let fetch_timer =
+            LiveTimer::maybe_new(!quiet, &format!("Fetching from {}...", remote_info.name));
+        match remote::fetch_remote(repo.workdir()?, &remote_info.name) {
+            Ok(()) => {
+                LiveTimer::maybe_finish_ok(fetch_timer, "done");
+                "ok".to_string()
+            }
+            Err(_) => {
+                LiveTimer::maybe_finish_warn(fetch_timer, "skipped (continuing with local refs)");
+                "failed (continued with cached refs)".to_string()
             }
         }
-        Err(_) => {
-            if !quiet {
-                println!("{} (continuing with local refs)", "skipped".yellow());
-            }
-        }
-    }
+    };
 
     // Check which branches exist on remote
     let remote_branches = remote::get_remote_branches(repo.workdir()?, &remote_info.name)?;
 
     // Verify trunk exists on remote
     if !remote_branches.contains(&stack.trunk) {
-        anyhow::bail!(
-            "Base branch '{}' does not exist on the remote.\n\n\
-             This can happen if:\n  \
-             - This is a new repository that hasn't been pushed yet\n  \
-             - The default branch has a different name on GitHub\n\n\
-             To fix this, push your base branch first:\n  \
-             git push -u {} {}",
-            stack.trunk,
-            remote_info.name,
-            stack.trunk
-        );
+        if no_fetch {
+            anyhow::bail!(
+                "Base branch '{}' was not found in cached ref '{}/{}'.\n\
+                 You used --no-fetch, so stax did not refresh remote refs.\n\n\
+                 Try one of:\n  \
+                 - Run without --no-fetch\n  \
+                 - git fetch {} {}\n",
+                stack.trunk,
+                remote_info.name,
+                stack.trunk,
+                remote_info.name,
+                stack.trunk
+            );
+        } else {
+            anyhow::bail!(
+                "Base branch '{}' does not exist on the remote.\n\n\
+                 This can happen if:\n  \
+                 - This is a new repository that hasn't been pushed yet\n  \
+                 - The default branch has a different name on GitHub\n\n\
+                 To fix this, push your base branch first:\n  \
+                 git push -u {} {}",
+                stack.trunk,
+                remote_info.name,
+                stack.trunk
+            );
+        }
     }
 
     if matches!(scope, SubmitScope::Branch | SubmitScope::Upstack) {
@@ -191,18 +247,19 @@ pub fn run(
             &current,
             &remote_info.name,
             &branches_to_submit,
+            no_fetch,
         )?;
     }
 
     // Build plan - determine which PRs need create vs update
-    if !quiet {
-        print!("  Planning PR operations... ");
-        std::io::Write::flush(&mut std::io::stdout()).ok();
-    }
+    let planning_timer = LiveTimer::maybe_new(!quiet, "Planning PR operations...");
+    let planning_started_at = Instant::now();
+    let mut timings = SubmitPhaseTimings::default();
+    let mut full_scan_fallbacks = 0usize;
 
     let mut plans: Vec<PrPlan> = Vec::new();
     let mut rt: Option<tokio::runtime::Runtime> = None;
-    let mut client: Option<GitHubClient> = None;
+    let client: Option<GitHubClient>;
 
     if no_pr {
         let runtime = tokio::runtime::Runtime::new().ok();
@@ -213,6 +270,7 @@ pub fn run(
                 })
                 .ok()
         });
+        client = gh_client.clone();
         let mut open_prs_by_head: Option<HashMap<String, PrInfoWithHead>> = None;
 
         for branch in &branches_to_submit {
@@ -221,6 +279,7 @@ pub fn run(
             let is_empty = empty_set.contains(branch);
             let needs_push = branch_needs_push(repo.workdir()?, &remote_info.name, branch);
             let mut existing_pr = None;
+            let had_metadata_pr = meta.pr_info.as_ref().filter(|p| p.number > 0).is_some();
 
             // Best-effort metadata refresh when no-pr is used.
             if !is_empty {
@@ -228,16 +287,45 @@ pub fn run(
                     let mut found_pr: Option<PrInfoWithHead> = None;
 
                     if let Some(pr_info) = meta.pr_info.as_ref().filter(|p| p.number > 0) {
+                        let lookup_started_at = Instant::now();
                         found_pr = runtime
                             .block_on(async { gh_client.get_pr_with_head(pr_info.number).await })
                             .ok();
+                        timings.open_pr_discovery += lookup_started_at.elapsed();
                     }
 
                     if found_pr.is_none() {
+                        let lookup_started_at = Instant::now();
+                        found_pr = runtime
+                            .block_on(async {
+                                gh_client
+                                    .find_open_pr_by_head(remote_info.owner(), branch)
+                                    .await
+                            })
+                            .ok()
+                            .flatten();
+                        timings.open_pr_discovery += lookup_started_at.elapsed();
+                    }
+
+                    if found_pr.is_none() && (had_metadata_pr || remote_branches.contains(branch)) {
+                        full_scan_fallbacks += 1;
+                        if verbose && !quiet {
+                            println!(
+                                "    Falling back to full open PR scan for {} (metadata mismatch)",
+                                branch.cyan()
+                            );
+                        }
                         if open_prs_by_head.is_none() {
+                            let lookup_started_at = Instant::now();
                             open_prs_by_head = runtime
                                 .block_on(async { gh_client.list_open_prs_by_head().await })
                                 .ok();
+                            timings.open_pr_discovery += lookup_started_at.elapsed();
+                            if verbose && !quiet {
+                                if let Some(map) = &open_prs_by_head {
+                                    println!("      Cached {} open PRs", map.len());
+                                }
+                            }
                         }
                         if let Some(map) = &open_prs_by_head {
                             found_pr = map.get(branch).cloned();
@@ -302,6 +390,7 @@ pub fn run(
                 .context(format!("No metadata for branch {}", branch))?;
 
             let is_empty = empty_set.contains(branch);
+            let had_metadata_pr = meta.pr_info.as_ref().filter(|p| p.number > 0).is_some();
 
             // Check if PR exists (skip for empty branches)
             let mut existing_pr: Option<PrInfoWithHead> = None;
@@ -315,6 +404,7 @@ pub fn run(
                         println!("      Using metadata PR #{}", pr_info.number);
                     }
 
+                    let lookup_started_at = Instant::now();
                     match runtime
                         .block_on(async { gh_client.get_pr_with_head(pr_info.number).await })
                     {
@@ -323,7 +413,7 @@ pub fn run(
                                 existing_pr = Some(pr);
                             } else if verbose && !quiet {
                                 println!(
-                                    "      PR #{} head '{}' does not match '{}', falling back",
+                                    "      PR #{} head '{}' does not match '{}', trying head lookup",
                                     pr_info.number, pr.head, branch
                                 );
                             }
@@ -331,21 +421,42 @@ pub fn run(
                         Err(_) => {
                             if verbose && !quiet {
                                 println!(
-                                    "      Failed to fetch PR #{} from metadata, falling back",
+                                    "      Failed to fetch PR #{} from metadata, trying head lookup",
                                     pr_info.number
                                 );
                             }
                         }
                     }
+                    timings.open_pr_discovery += lookup_started_at.elapsed();
                 }
 
                 if existing_pr.is_none() {
-                    if open_prs_by_head.is_none() {
-                        if verbose && !quiet {
-                            println!("      Listing open PRs...");
+                    let lookup_started_at = Instant::now();
+                    existing_pr = runtime.block_on(async {
+                        gh_client
+                            .find_open_pr_by_head(remote_info.owner(), branch)
+                            .await
+                    })?;
+                    timings.open_pr_discovery += lookup_started_at.elapsed();
+                    if verbose && !quiet {
+                        if let Some(found) = &existing_pr {
+                            println!("      Found open PR #{} via head lookup", found.info.number);
+                        } else {
+                            println!("      No open PR found via head lookup");
                         }
+                    }
+                }
+
+                if existing_pr.is_none() && (had_metadata_pr || remote_branches.contains(branch)) {
+                    full_scan_fallbacks += 1;
+                    if verbose && !quiet {
+                        println!("      Falling back to full open PR scan (metadata mismatch)");
+                    }
+                    if open_prs_by_head.is_none() {
+                        let lookup_started_at = Instant::now();
                         let prs =
                             runtime.block_on(async { gh_client.list_open_prs_by_head().await })?;
+                        timings.open_pr_discovery += lookup_started_at.elapsed();
                         if verbose && !quiet {
                             println!("      Cached {} open PRs", prs.len());
                         }
@@ -355,9 +466,12 @@ pub fn run(
                         existing_pr = map.get(branch).cloned();
                         if verbose && !quiet {
                             if let Some(found) = &existing_pr {
-                                println!("      Found open PR #{} in list", found.info.number);
+                                println!(
+                                    "      Found open PR #{} in fallback list",
+                                    found.info.number
+                                );
                             } else {
-                                println!("      No open PR found in list");
+                                println!("      No open PR found in fallback list");
                             }
                         }
                     }
@@ -437,10 +551,8 @@ pub fn run(
         rt = Some(runtime);
         client = Some(gh_client);
     }
-
-    if !quiet {
-        println!("{}", "done".green());
-    }
+    timings.planning = planning_started_at.elapsed();
+    LiveTimer::maybe_finish_ok(planning_timer, "done");
 
     // Show plan summary (exclude empty branches from PR counts)
     let creates: Vec<_> = plans
@@ -614,18 +726,17 @@ pub fn run(
             };
 
             // Ask about draft vs publish (only if --draft wasn't explicitly set)
-            let is_draft = if draft_flag_set {
-                draft
-            } else if no_prompt {
-                false // default to publish in no-prompt mode
+            let is_draft = if let Some(is_draft) =
+                resolve_is_draft_without_prompt(draft_flag_set, draft, no_prompt)
+            {
+                is_draft
             } else {
-                let options = vec!["Publish immediately", "Create as draft"];
                 let choice = Select::with_theme(&ColorfulTheme::default())
                     .with_prompt("  PR type")
-                    .items(&options)
-                    .default(0)
+                    .items(&PR_TYPE_OPTIONS)
+                    .default(PR_TYPE_DEFAULT_INDEX)
                     .interact()?;
-                choice == 1
+                choice == PR_TYPE_DEFAULT_INDEX
             };
 
             plan.title = Some(title);
@@ -682,10 +793,7 @@ pub fn run(
         }
 
         for plan in &branches_needing_push {
-            if !quiet {
-                print!("  {}... ", plan.branch);
-                std::io::Write::flush(&mut std::io::stdout()).ok();
-            }
+            let push_timer = LiveTimer::maybe_new(!quiet, &format!("Pushing {}...", plan.branch));
 
             // Get local OID before push (this is what we're pushing)
             let local_oid = repo.branch_commit(&plan.branch).ok();
@@ -699,11 +807,10 @@ pub fn run(
                             tx.record_remote_after(&remote_info.name, &plan.branch, oid);
                         }
                     }
-                    if !quiet {
-                        println!("{}", "done".green());
-                    }
+                    LiveTimer::maybe_finish_ok(push_timer, "done");
                 }
                 Err(e) => {
+                    LiveTimer::maybe_finish_err(push_timer, "failed");
                     if let Some(tx) = tx {
                         tx.finish_err(
                             &format!("Push failed: {}", e),
@@ -725,6 +832,15 @@ pub fn run(
         if !quiet {
             println!();
             println!("{}", "✓ Branches pushed successfully!".green().bold());
+            if verbose {
+                print_verbose_network_summary(
+                    client.as_ref(),
+                    &remote_info.name,
+                    &fetch_summary,
+                    &timings,
+                    full_scan_fallbacks,
+                );
+            }
         }
         return Ok(());
     }
@@ -734,10 +850,21 @@ pub fn run(
         .iter()
         .any(|p| !p.is_empty && (p.existing_pr.is_none() || p.needs_pr_update));
 
-    if !any_pr_work && branches_needing_push.is_empty() {
+    let any_existing_prs = plans.iter().any(|p| !p.is_empty && p.existing_pr.is_some());
+
+    if !any_pr_work && branches_needing_push.is_empty() && !any_existing_prs {
         if !quiet {
             println!();
             println!("{}", "✓ Stack already up to date!".green().bold());
+            if verbose {
+                print_verbose_network_summary(
+                    client.as_ref(),
+                    &remote_info.name,
+                    &fetch_summary,
+                    &timings,
+                    full_scan_fallbacks,
+                );
+            }
         }
         return Ok(());
     }
@@ -751,9 +878,13 @@ pub fn run(
     let rt = rt.context("Internal error: missing runtime for PR submission")?;
     let client = client.context("Internal error: missing GitHub client for PR submission")?;
 
-    rt.block_on(async {
+    let (open_pr_url, async_timings, async_full_scan_fallbacks) = rt.block_on(async {
         let mut pr_infos: Vec<StackPrInfo> = Vec::new();
+        let mut created_pr_numbers: HashSet<u64> = HashSet::new();
+        let mut async_timings = SubmitPhaseTimings::default();
+        let async_full_scan_fallbacks = 0usize;
 
+        let create_update_started_at = Instant::now();
         for plan in &plans {
             // Skip empty branches for PR operations
             if plan.is_empty {
@@ -763,16 +894,69 @@ pub fn run(
             let meta = BranchMetadata::read(repo.inner(), &plan.branch)?
                 .context(format!("No metadata for branch {}", plan.branch))?;
 
-            if plan.existing_pr.is_none() {
+            if let Some(existing_pr_number) = plan.existing_pr {
+                if plan.needs_pr_update {
+                    // Update existing PR (only if needed)
+                    let update_timer = LiveTimer::maybe_new(
+                        !quiet,
+                        &format!("Updating {} #{}...", plan.branch, existing_pr_number),
+                    );
+
+                    // Update base if needed
+                    client
+                        .update_pr_base(existing_pr_number, &plan.parent)
+                        .await?;
+
+                    apply_pr_metadata(&client, existing_pr_number, &reviewers, &labels, &assignees)
+                        .await?;
+
+                    // Re-request review from existing reviewers if flag is set
+                    if rerequest_review {
+                        let existing_reviewers = client
+                            .get_requested_reviewers(existing_pr_number)
+                            .await
+                            .unwrap_or_default();
+                        if !existing_reviewers.is_empty() {
+                            client
+                                .request_reviewers(existing_pr_number, &existing_reviewers)
+                                .await?;
+                        }
+                    }
+
+                    LiveTimer::maybe_finish_ok(update_timer, "done");
+
+                    // Get current PR state
+                    let pr = client.get_pr(existing_pr_number).await?;
+
+                    let updated_meta = BranchMetadata {
+                        pr_info: Some(crate::engine::metadata::PrInfo {
+                            number: pr.number,
+                            state: pr.state.clone(),
+                            is_draft: Some(pr.is_draft),
+                        }),
+                        ..meta
+                    };
+                    updated_meta.write(repo.inner(), &plan.branch)?;
+
+                    pr_infos.push(StackPrInfo {
+                        branch: plan.branch.clone(),
+                        pr_number: Some(pr.number),
+                    });
+                } else {
+                    // No-op - just add to pr_infos for summary
+                    pr_infos.push(StackPrInfo {
+                        branch: plan.branch.clone(),
+                        pr_number: Some(existing_pr_number),
+                    });
+                }
+            } else {
                 // Create new PR
                 let title = plan.title.as_ref().unwrap();
                 let body = plan.body.as_ref().unwrap();
                 let is_draft = plan.is_draft.unwrap_or(draft);
 
-                if !quiet {
-                    print!("  Creating {}... ", plan.branch);
-                    std::io::Write::flush(&mut std::io::stdout()).ok();
-                }
+                let create_timer =
+                    LiveTimer::maybe_new(!quiet, &format!("Creating {}...", plan.branch));
 
                 let pr = client
                     .create_pr(&plan.branch, &plan.parent, title, body, is_draft)
@@ -782,17 +966,16 @@ pub fn run(
                          This may happen if:\n  \
                          - The base branch '{}' doesn't exist on GitHub\n  \
                          - The branch has no commits different from base\n  \
+                         - GitHub API request timed out (check network/VPN and retry)\n  \
                          Try: git log {}..{} to see the commits",
                         plan.branch, plan.parent, plan.parent, plan.parent, plan.branch
                     ))?;
+                created_pr_numbers.insert(pr.number);
 
-                if !quiet {
-                    println!(
-                        "{} {}",
-                        "created".green(),
-                        format!("#{}", pr.number).dimmed()
-                    );
-                }
+                LiveTimer::maybe_finish_ok(
+                    create_timer,
+                    &format!("created {}", format!("#{}", pr.number).dimmed()),
+                );
 
                 // Update metadata with PR info
                 let updated_meta = BranchMetadata {
@@ -811,69 +994,57 @@ pub fn run(
                     branch: plan.branch.clone(),
                     pr_number: Some(pr.number),
                 });
-            } else if plan.needs_pr_update {
-                // Update existing PR (only if needed)
-                let pr_number = plan.existing_pr.unwrap();
-                if !quiet {
-                    print!("  Updating {} #{}... ", plan.branch, pr_number);
-                    std::io::Write::flush(&mut std::io::stdout()).ok();
-                }
-
-                // Update base if needed
-                client.update_pr_base(pr_number, &plan.parent).await?;
-
-                apply_pr_metadata(&client, pr_number, &reviewers, &labels, &assignees).await?;
-
-                if !quiet {
-                    println!("{}", "done".green());
-                }
-
-                // Get current PR state
-                let pr = client.get_pr(pr_number).await?;
-
-                let updated_meta = BranchMetadata {
-                    pr_info: Some(crate::engine::metadata::PrInfo {
-                        number: pr.number,
-                        state: pr.state.clone(),
-                        is_draft: Some(pr.is_draft),
-                    }),
-                    ..meta
-                };
-                updated_meta.write(repo.inner(), &plan.branch)?;
-
-                pr_infos.push(StackPrInfo {
-                    branch: plan.branch.clone(),
-                    pr_number: Some(pr.number),
-                });
-            } else {
-                // No-op - just add to pr_infos for summary
-                pr_infos.push(StackPrInfo {
-                    branch: plan.branch.clone(),
-                    pr_number: plan.existing_pr,
-                });
             }
         }
+        async_timings.pr_create_update = create_update_started_at.elapsed();
 
-        // Update stack comment on ALL PRs in the stack
+        // Sync stack links on ALL PRs in the stack, even on otherwise no-op submit runs.
         let prs_with_numbers: Vec<_> = pr_infos
             .iter()
             .filter_map(|p| p.pr_number.map(|num| (num, p.branch.clone())))
             .collect();
 
+        let stack_links_started_at = Instant::now();
         for (pr_number, _branch) in &prs_with_numbers {
-            if !quiet {
-                print!("  Updating stack comment on #{}... ", pr_number);
-                std::io::Write::flush(&mut std::io::stdout()).ok();
+            let sync_timer =
+                LiveTimer::maybe_new(!quiet, &format!("Syncing stack links on #{}...", pr_number));
+            let stack_links =
+                generate_stack_links_markdown(&pr_infos, *pr_number, &remote_info, &stack.trunk);
+
+            match stack_links_mode {
+                StackLinksMode::Comment | StackLinksMode::Both => {
+                    if created_pr_numbers.contains(pr_number) {
+                        client
+                            .create_stack_comment(*pr_number, &stack_links)
+                            .await?;
+                    } else {
+                        client
+                            .update_stack_comment(*pr_number, &stack_links)
+                            .await?;
+                    }
+                }
+                StackLinksMode::Body | StackLinksMode::Off => {
+                    client.delete_stack_comment(*pr_number).await?;
+                }
             }
-            let stack_comment =
-                generate_stack_comment(&pr_infos, *pr_number, &remote_info, &stack.trunk);
-            client
-                .update_stack_comment(*pr_number, &stack_comment)
-                .await?;
-            if !quiet {
-                println!("{}", "done".green());
+
+            let current_body = client.get_pr_body(*pr_number).await?;
+            let desired_body = match stack_links_mode {
+                StackLinksMode::Body | StackLinksMode::Both => {
+                    upsert_stack_links_in_body(&current_body, &stack_links)
+                }
+                StackLinksMode::Comment | StackLinksMode::Off => {
+                    remove_stack_links_from_body(&current_body)
+                }
+            };
+
+            if desired_body != current_body {
+                client.update_pr_body(*pr_number, &desired_body).await?;
             }
+
+            LiveTimer::maybe_finish_ok(sync_timer, "done");
         }
+        async_timings.stack_links = stack_links_started_at.elapsed();
 
         if !quiet {
             println!();
@@ -889,12 +1060,53 @@ pub fn run(
             }
         }
 
-        Ok::<(), anyhow::Error>(())
+        let open_pr_url = if open {
+            pr_infos
+                .iter()
+                .find(|pr_info| pr_info.branch == current)
+                .and_then(|pr_info| pr_info.pr_number)
+                .map(|num| remote_info.pr_url(num))
+        } else {
+            None
+        };
+
+        Ok::<(Option<String>, SubmitPhaseTimings, usize), anyhow::Error>((
+            open_pr_url,
+            async_timings,
+            async_full_scan_fallbacks,
+        ))
     })?;
+    timings.open_pr_discovery += async_timings.open_pr_discovery;
+    timings.pr_create_update += async_timings.pr_create_update;
+    timings.stack_links += async_timings.stack_links;
+    full_scan_fallbacks += async_full_scan_fallbacks;
+
+    if let Some(pr_url) = open_pr_url {
+        if !quiet {
+            println!("Opening {} in browser...", pr_url.cyan());
+        }
+        open_in_browser(&pr_url);
+    } else if open && !quiet {
+        eprintln!(
+            "  {} No PR found for current branch {}; nothing to open.",
+            "!".yellow(),
+            current.cyan()
+        );
+    }
 
     // Finish transaction successfully
     if let Some(tx) = tx {
         tx.finish_ok()?;
+    }
+
+    if verbose && !quiet {
+        print_verbose_network_summary(
+            Some(&client),
+            &remote_info.name,
+            &fetch_summary,
+            &timings,
+            full_scan_fallbacks,
+        );
     }
 
     Ok(())
@@ -913,6 +1125,23 @@ fn push_branch(workdir: &std::path::Path, remote: &str, branch: &str) -> Result<
         anyhow::bail!("Failed to push branch {}", branch);
     }
     Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn().ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).spawn().ok();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/c", "start", url]).spawn().ok();
+    }
 }
 
 fn resolve_branches_for_scope(stack: &Stack, current: &str, scope: SubmitScope) -> Vec<String> {
@@ -945,6 +1174,7 @@ fn validate_narrow_scope_submit(
     current: &str,
     remote_name: &str,
     branches_to_submit: &[String],
+    no_fetch: bool,
 ) -> Result<()> {
     if matches!(scope, SubmitScope::Branch) && current == stack.trunk {
         anyhow::bail!(
@@ -988,15 +1218,29 @@ fn validate_narrow_scope_submit(
         }
 
         if !branch_matches_remote(repo.workdir()?, remote_name, &parent) {
-            anyhow::bail!(
-                "Parent branch '{}' is not in sync with '{}/{}'.\n\
-                 Narrow scope submit for '{}' is unsafe because its parent is excluded.\n\
-                 Run `stax downstack submit` or `stax submit` to include ancestors first.",
-                parent,
-                remote_name,
-                parent,
-                branch
-            );
+            if no_fetch {
+                anyhow::bail!(
+                    "Parent branch '{}' is not in sync with cached '{}/{}'.\n\
+                     You used --no-fetch, so cached refs may be stale.\n\
+                     Try rerunning without --no-fetch, or run `git fetch {}` first.\n\
+                     Narrow scope submit for '{}' is unsafe while parent appears out-of-sync.",
+                    parent,
+                    remote_name,
+                    parent,
+                    remote_name,
+                    branch
+                );
+            } else {
+                anyhow::bail!(
+                    "Parent branch '{}' is not in sync with '{}/{}'.\n\
+                     Narrow scope submit for '{}' is unsafe because its parent is excluded.\n\
+                     Run `stax downstack submit` or `stax submit` to include ancestors first.",
+                    parent,
+                    remote_name,
+                    parent,
+                    branch
+                );
+            }
         }
     }
 
@@ -1188,6 +1432,73 @@ async fn apply_pr_metadata(
     Ok(())
 }
 
+fn print_verbose_network_summary(
+    client: Option<&GitHubClient>,
+    remote_name: &str,
+    fetch_summary: &str,
+    timings: &SubmitPhaseTimings,
+    full_scan_fallbacks: usize,
+) {
+    println!();
+    println!("{}", "Verbose network summary:".bold());
+    println!(
+        "  {:<28} {}",
+        format!("git fetch {}", remote_name),
+        fetch_summary
+    );
+
+    if let Some(client) = client {
+        let stats = client.api_call_stats();
+        println!(
+            "  {:<28} {}",
+            "github.api.total",
+            stats.total_requests.to_string().cyan()
+        );
+        if stats.by_operation.is_empty() {
+            println!("  {}", "No GitHub API requests recorded".dimmed());
+        } else {
+            for (operation, count) in stats.by_operation {
+                println!("    {:<28} {}", operation, count);
+            }
+        }
+    } else {
+        println!("  {:<28} {}", "github.api.total", "0".cyan());
+        println!("  {}", "No GitHub client available".dimmed());
+    }
+
+    println!();
+    println!("{}", "Phase timings:".bold());
+    println!("  {:<28} {}", "planning", format_duration(timings.planning));
+    println!(
+        "  {:<28} {}",
+        "open PR discovery",
+        format_duration(timings.open_pr_discovery)
+    );
+    println!(
+        "  {:<28} {}",
+        "create/update PRs",
+        format_duration(timings.pr_create_update)
+    );
+    println!(
+        "  {:<28} {}",
+        "stack links",
+        format_duration(timings.stack_links)
+    );
+    println!(
+        "  {:<28} {}",
+        "full-scan fallbacks",
+        full_scan_fallbacks.to_string().cyan()
+    );
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs_f64() < 0.001 {
+        "0.000s".to_string()
+    } else {
+        format!("{:.3}s", duration.as_secs_f64())
+    }
+}
+
 /// Generate a PR body using an AI agent (for --ai-body flag).
 /// Loads agent/model from config, collects diff and commits, invokes the AI CLI.
 fn generate_ai_body(
@@ -1218,4 +1529,36 @@ fn generate_ai_body(
     let prompt = generate::build_ai_prompt(&diff_stat, &diff, &commits, template);
 
     generate::invoke_ai_agent(&agent, model.as_deref(), &prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_is_draft_without_prompt, PR_TYPE_DEFAULT_INDEX, PR_TYPE_OPTIONS};
+
+    #[test]
+    fn no_prompt_defaults_to_draft() {
+        assert_eq!(
+            resolve_is_draft_without_prompt(false, false, true),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn explicit_draft_flag_still_forces_draft() {
+        assert_eq!(
+            resolve_is_draft_without_prompt(true, true, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn explicit_no_draft_flag_still_requires_prompt() {
+        assert_eq!(resolve_is_draft_without_prompt(false, false, false), None);
+    }
+
+    #[test]
+    fn interactive_default_option_is_draft() {
+        assert_eq!(PR_TYPE_DEFAULT_INDEX, 0);
+        assert_eq!(PR_TYPE_OPTIONS[PR_TYPE_DEFAULT_INDEX], "Create as draft");
+    }
 }

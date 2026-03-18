@@ -12,11 +12,15 @@ pub struct Config {
     #[serde(default)]
     pub remote: RemoteConfig,
     #[serde(default)]
+    pub submit: SubmitConfig,
+    #[serde(default)]
     pub ui: UiConfig,
     #[serde(default)]
     pub ai: AiConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
+    pub worktree: WorktreeConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +66,23 @@ pub struct RemoteConfig {
     pub api_base_url: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct SubmitConfig {
+    /// Where stax-managed stack links should be synced on submit.
+    #[serde(default)]
+    pub stack_links: StackLinksMode,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StackLinksMode {
+    #[default]
+    Comment,
+    Body,
+    Both,
+    Off,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UiConfig {
     /// Whether to show contextual tips/suggestions (default: true)
@@ -90,6 +111,44 @@ pub struct AuthConfig {
     /// Optional GitHub hostname for `gh auth token --hostname` (enterprise)
     #[serde(default)]
     pub gh_hostname: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorktreeConfig {
+    /// Directory for stax-managed worktrees. Empty means the default external root:
+    /// ~/.stax/worktrees/<repo>.
+    #[serde(default = "default_worktree_root_dir")]
+    pub root_dir: String,
+    #[serde(default)]
+    pub hooks: WorktreeHooksConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct WorktreeHooksConfig {
+    /// Blocking hook run after creating a worktree and before launch
+    #[serde(default)]
+    pub post_create: Option<String>,
+    /// Background hook run after a new worktree is ready
+    #[serde(default)]
+    pub post_start: Option<String>,
+    /// Background hook run after jumping to an existing worktree
+    #[serde(default)]
+    pub post_go: Option<String>,
+    /// Blocking hook run before removing a worktree
+    #[serde(default)]
+    pub pre_remove: Option<String>,
+    /// Background hook run after removing a worktree
+    #[serde(default)]
+    pub post_remove: Option<String>,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            root_dir: default_worktree_root_dir(),
+            hooks: WorktreeHooksConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +231,10 @@ fn default_replacement() -> String {
     "-".to_string()
 }
 
+fn default_worktree_root_dir() -> String {
+    String::new()
+}
+
 fn default_remote_name() -> String {
     "origin".to_string()
 }
@@ -241,6 +304,14 @@ impl Config {
         let content = toml::to_string_pretty(self)?;
         fs::write(&path, content)?;
         Ok(())
+    }
+
+    /// Clear any saved AI agent/model defaults so interactive commands can re-prompt.
+    pub fn clear_ai_defaults(&mut self) -> bool {
+        let had_saved_defaults = self.ai.agent.is_some() || self.ai.model.is_some();
+        self.ai.agent = None;
+        self.ai.model = None;
+        had_saved_defaults
     }
 
     /// Get GitHub token (from env var, credentials file, or gh cli)

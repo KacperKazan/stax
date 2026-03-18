@@ -1,13 +1,13 @@
 use crate::config::Config;
 use crate::engine::Stack;
-use crate::git::{refs, GitRepo};
-use crate::remote;
+use crate::git::{checkout_branch_in, refs, GitRepo};
 use anyhow::Result;
 use colored::{Color, Colorize};
 use console::truncate_str;
 use crossterm::terminal;
 use dialoguer::{theme::ColorfulTheme, FuzzySelect};
 use std::collections::HashSet;
+use std::path::Path;
 
 // Colors for different columns (matching status.rs)
 const COLUMN_COLORS: &[Color] = &[
@@ -20,6 +20,7 @@ const COLUMN_COLORS: &[Color] = &[
     Color::BrightMagenta,
     Color::BrightBlue,
 ];
+const LINKED_WORKTREE_GLYPH: &str = "↳";
 
 /// Represents a branch in the display with its column position
 struct DisplayBranch {
@@ -34,6 +35,7 @@ struct CheckoutRow {
 
 pub fn run(branch: Option<String>, trunk: bool, parent: bool, child: Option<usize>) -> Result<()> {
     let repo = GitRepo::open()?;
+    let workdir = repo.workdir()?.to_path_buf();
     let current = repo.current_branch()?;
 
     if branch.is_some() && (trunk || parent || child.is_some()) {
@@ -122,7 +124,7 @@ pub fn run(branch: Option<String>, trunk: bool, parent: bool, child: Option<usiz
                     .unwrap_or(0);
 
                 let selection = FuzzySelect::with_theme(&theme)
-                    .with_prompt("Checkout a branch (autocomplete or arrow keys)")
+                    .with_prompt("Checkout a branch (type to filter)")
                     .items(&items)
                     .default(default_index)
                     .highlight_matches(false) // Disabled - conflicts with ANSI colors
@@ -136,11 +138,11 @@ pub fn run(branch: Option<String>, trunk: bool, parent: bool, child: Option<usiz
     if target == current {
         println!("Already on '{}'", target);
     } else {
-        // Save current branch as previous before switching
-        if let Err(e) = refs::write_prev_branch(repo.inner(), &current) {
+        drop(repo);
+        if let Err(e) = refs::write_prev_branch_at(&workdir, &current) {
             eprintln!("Warning: failed to save previous branch: {}", e);
         }
-        repo.checkout(&target)?;
+        checkout_branch_in(&workdir, &target)?;
         println!("Switched to branch '{}'", target);
     }
 
@@ -150,10 +152,13 @@ pub fn run(branch: Option<String>, trunk: bool, parent: bool, child: Option<usiz
 fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<Vec<CheckoutRow>> {
     let workdir = repo.workdir()?;
     let config = Config::load()?;
-    let remote_branches = remote::get_remote_branches(workdir, config.remote_name())
-        .unwrap_or_default()
+    let linked_worktrees_by_branch: HashSet<String> = repo
+        .list_worktrees()?
         .into_iter()
-        .collect::<HashSet<_>>();
+        .filter(|worktree| !worktree.is_main && !worktree.is_prunable)
+        .filter_map(|worktree| worktree.branch)
+        .collect();
+    let show_worktree_column = !linked_worktrees_by_branch.is_empty();
 
     let trunk_info = stack.branches.get(&stack.trunk);
     let trunk_children: Vec<String> = trunk_info
@@ -178,7 +183,7 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
             i,
             &mut display_branches,
             &mut max_column,
-        );
+        )?;
     }
 
     let tree_target_width = (max_column + 1) * 2;
@@ -195,7 +200,8 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
             .unwrap_or((0, 0));
         let needs_restack = entry.map(|b| b.needs_restack).unwrap_or(false);
         let has_pr = entry.and_then(|b| b.pr_number).is_some();
-        let has_remote = remote_branches.contains(branch) || has_pr;
+        let has_remote = remote_branch_exists(workdir, config.remote_name(), branch) || has_pr;
+        let has_linked_worktree = linked_worktrees_by_branch.contains(branch);
 
         let prev_branch_col = if i > 0 {
             Some(display_branches[i - 1].column)
@@ -227,13 +233,8 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
             visual_width += 1;
         }
 
-        let mut info_str = String::new();
-        info_str.push(' ');
-        if has_remote {
-            info_str.push_str(&format!("{} ", "☁️".bright_blue()));
-        } else {
-            info_str.push_str("   ");
-        }
+        let mut info_str =
+            render_presence_markers(has_remote, show_worktree_column, has_linked_worktree);
 
         let branch_color = COLUMN_COLORS[db.column % COLUMN_COLORS.len()];
         if is_current {
@@ -293,13 +294,11 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
         trunk_visual_width += 1;
     }
 
-    let mut trunk_info = String::new();
-    trunk_info.push(' ');
-    if remote_branches.contains(&stack.trunk) {
-        trunk_info.push_str(&format!("{} ", "☁️".bright_blue()));
-    } else {
-        trunk_info.push_str("   ");
-    }
+    let mut trunk_info = render_presence_markers(
+        remote_branch_exists(workdir, config.remote_name(), &stack.trunk),
+        show_worktree_column,
+        linked_worktrees_by_branch.contains(&stack.trunk),
+    );
     if is_trunk_current {
         trunk_info.push_str(&format!("{}", stack.trunk.color(trunk_color).bold()));
     } else {
@@ -330,6 +329,40 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
     Ok(rows)
 }
 
+fn render_presence_markers(
+    has_remote: bool,
+    show_worktree_column: bool,
+    has_linked_worktree: bool,
+) -> String {
+    let mut info_str = String::new();
+    info_str.push(' ');
+    if has_remote {
+        info_str.push_str(&format!("{} ", "☁️".bright_blue()));
+    } else {
+        info_str.push_str("   ");
+    }
+
+    if show_worktree_column {
+        if has_linked_worktree {
+            info_str.push_str(&format!("{} ", LINKED_WORKTREE_GLYPH.bright_cyan()));
+        } else {
+            info_str.push_str("  ");
+        }
+    }
+
+    info_str
+}
+
+fn remote_branch_exists(workdir: &Path, remote_name: &str, branch: &str) -> bool {
+    let remote_ref = format!("refs/remotes/{}/{}", remote_name, branch);
+    std::process::Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &remote_ref])
+        .current_dir(workdir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn truncate_display(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -352,8 +385,18 @@ fn collect_display_branches_with_nesting(
     base_column: usize,
     result: &mut Vec<DisplayBranch>,
     max_column: &mut usize,
-) {
-    collect_recursive(stack, branch, base_column, result, max_column);
+) -> Result<()> {
+    let mut active = HashSet::new();
+    let mut seen = HashSet::new();
+    collect_recursive(
+        stack,
+        branch,
+        base_column,
+        result,
+        max_column,
+        &mut active,
+        &mut seen,
+    )
 }
 
 fn collect_recursive(
@@ -362,7 +405,18 @@ fn collect_recursive(
     column: usize,
     result: &mut Vec<DisplayBranch>,
     max_column: &mut usize,
-) {
+    active: &mut HashSet<String>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    if active.contains(branch) {
+        anyhow::bail!("Cycle detected in stack metadata at branch '{}'", branch);
+    }
+    if seen.contains(branch) {
+        return Ok(());
+    }
+
+    active.insert(branch.to_string());
+    seen.insert(branch.to_string());
     *max_column = (*max_column).max(column);
 
     if let Some(info) = stack.branches.get(branch) {
@@ -371,21 +425,24 @@ fn collect_recursive(
         if !children.is_empty() {
             children.sort();
             for (i, child) in children.iter().enumerate() {
-                collect_recursive(stack, child, column + i, result, max_column);
+                collect_recursive(stack, child, column + i, result, max_column, active, seen)?;
             }
         }
     }
 
+    active.remove(branch);
     result.push(DisplayBranch {
         name: branch.to_string(),
         column,
     });
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::stack::StackBranch;
+    use regex::Regex;
     use std::collections::HashMap;
 
     fn test_stack() -> Stack {
@@ -481,7 +538,8 @@ mod tests {
                 i,
                 &mut display_branches,
                 &mut max_column,
-            );
+            )
+            .unwrap();
         }
         let names: Vec<_> = display_branches.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["auth-ui", "auth-api", "auth", "hotfix"]);
@@ -493,5 +551,43 @@ mod tests {
         let truncated = truncate_display(text, 16);
         assert!(console::measure_text_width(&truncated) <= 16);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn test_collect_display_branches_detects_cycle() {
+        let mut stack = test_stack();
+        stack.branches.get_mut("auth").unwrap().children = vec!["auth-api".to_string()];
+        stack.branches.get_mut("auth-api").unwrap().children = vec!["auth".to_string()];
+
+        let mut display_branches = Vec::new();
+        let mut max_column = 0;
+        let err = collect_display_branches_with_nesting(
+            &stack,
+            "auth",
+            0,
+            &mut display_branches,
+            &mut max_column,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Cycle detected in stack metadata"));
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        Regex::new(r"\x1b\[[0-9;]*m")
+            .expect("valid ANSI regex")
+            .replace_all(s, "")
+            .into_owned()
+    }
+
+    #[test]
+    fn test_render_presence_markers_aligns_worktree_column() {
+        assert_eq!(
+            strip_ansi(&render_presence_markers(true, true, true)),
+            " ☁️ ↳ "
+        );
+        assert_eq!(
+            strip_ansi(&render_presence_markers(false, true, false)),
+            "      "
+        );
     }
 }

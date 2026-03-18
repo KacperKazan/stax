@@ -18,13 +18,17 @@ pub fn run(no_pr: bool, no_submit: bool, auto_stash_pop: bool) -> Result<()> {
     warn_if_trunk_stale(&repo);
 
     commands::navigate::bottom()?;
-    commands::restack::run(false, false, true, auto_stash_pop)?;
-
-    if repo.rebase_in_progress()? {
-        return Ok(());
-    }
-
-    commands::upstack::restack::run(auto_stash_pop)?;
+    // A bottom-anchored restack already walks ancestors/current/descendants for
+    // this stack, so we do not need a follow-up upstack restack.
+    commands::restack::run(
+        false,
+        false,
+        false,
+        true,
+        true,
+        auto_stash_pop,
+        commands::restack::SubmitAfterRestack::No,
+    )?;
 
     if repo.rebase_in_progress()? {
         return Ok(());
@@ -37,6 +41,7 @@ pub fn run(no_pr: bool, no_submit: bool, auto_stash_pop: bool) -> Result<()> {
             commands::submit::SubmitScope::Stack,
             false,  // draft
             no_pr,  // no_pr (push but skip PR creation/updates)
+            false,  // no_fetch
             false,  // force
             true,   // yes
             true,   // no_prompt
@@ -44,11 +49,13 @@ pub fn run(no_pr: bool, no_submit: bool, auto_stash_pop: bool) -> Result<()> {
             vec![], // labels
             vec![], // assignees
             false,  // quiet
+            false,  // open
             false,  // verbose
             None,   // template
             false,  // no_template
             false,  // edit
             false,  // ai_body
+            false,  // rerequest_review
         )?;
     }
 
@@ -72,7 +79,11 @@ fn warn_if_trunk_stale(repo: &GitRepo) {
     // Count commits on remote that aren't in local trunk.
     // git rev-list --count <local>..<remote> — uses only local git objects.
     let output = Command::new("git")
-        .args(["rev-list", "--count", &format!("{}..{}", stack.trunk, remote_ref)])
+        .args([
+            "rev-list",
+            "--count",
+            &format!("{}..{}", stack.trunk, remote_ref),
+        ])
         .current_dir(workdir)
         .output();
 

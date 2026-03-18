@@ -9,9 +9,9 @@ theme:
   name: material
   features:
     - navigation.instant
-    - navigation.tabs
     - navigation.sections
     - navigation.top
+    - toc.integrate
     - content.code.copy
     - search.highlight
   palette:
@@ -67,6 +67,7 @@ nav:
   - Workflows:
       - Merge and Cascade: workflows/merge-and-cascade.md
       - Multi-Worktree: workflows/multi-worktree.md
+      - Agent Worktrees: workflows/agent-worktrees.md
       - Standup and Changelog: workflows/reporting.md
   - Safety:
       - Undo and Redo: safety/undo-redo.md

@@ -103,6 +103,28 @@ fn test_sync_alias_rs_help() {
     output.assert_success();
 }
 
+#[test]
+fn test_init_command_sets_trunk_branch() {
+    let repo = TestRepo::new();
+
+    let git_output = repo.git(&["branch", "master"]);
+    assert!(
+        git_output.status.success(),
+        "{}",
+        TestRepo::stderr(&git_output)
+    );
+
+    let output = repo.run_stax(&["init", "--trunk", "master"]);
+    output.assert_success();
+
+    let json = repo.get_status_json();
+    assert_eq!(json["trunk"], "master");
+
+    let trunk_output = repo.run_stax(&["trunk"]);
+    trunk_output.assert_success();
+    assert_eq!(repo.current_branch(), "master");
+}
+
 // =============================================================================
 // Restack Command Tests
 // =============================================================================
@@ -139,6 +161,15 @@ fn test_restack_quiet_flag() {
     repo.create_stack(&["feature"]);
 
     let output = repo.run_stax(&["restack", "--quiet"]);
+    output.assert_success();
+}
+
+#[test]
+fn test_restack_submit_after_no_flag() {
+    let repo = TestRepo::new();
+    repo.create_stack(&["feature"]);
+
+    let output = repo.run_stax(&["restack", "--submit-after", "no"]);
     output.assert_success();
 }
 
@@ -385,6 +416,36 @@ fn test_pr_help() {
 
     let output = repo.run_stax(&["pr", "--help"]);
     output.assert_success();
+    output.assert_stdout_contains("open");
+    output.assert_stdout_contains("list");
+}
+
+#[test]
+fn test_pr_open_help() {
+    let repo = TestRepo::new();
+
+    let output = repo.run_stax(&["pr", "open", "--help"]);
+    output.assert_success();
+}
+
+#[test]
+fn test_pr_list_help() {
+    let repo = TestRepo::new();
+
+    let output = repo.run_stax(&["pr", "list", "--help"]);
+    output.assert_success();
+    output.assert_stdout_contains("limit");
+    output.assert_stdout_contains("json");
+}
+
+#[test]
+fn test_issue_list_help() {
+    let repo = TestRepo::new();
+
+    let output = repo.run_stax(&["issue", "list", "--help"]);
+    output.assert_success();
+    output.assert_stdout_contains("limit");
+    output.assert_stdout_contains("json");
 }
 
 #[test]
@@ -408,6 +469,7 @@ fn test_submit_help() {
     let output = repo.run_stax(&["submit", "--help"]);
     output.assert_success();
     output.assert_stdout_contains("Submit");
+    output.assert_stdout_contains("open");
     output.assert_stdout_contains("verbose");
 }
 

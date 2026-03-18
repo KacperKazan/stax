@@ -6,10 +6,10 @@ A modern CLI for stacked Git branches and PRs.
 
 ## Why stax?
 
-- Blazing fast Rust binary (~22ms `stax ls` on a 10-branch stack)
+- Blazing fast Rust binary (~22ms `st ls` on a 10-branch stack)
 - Interactive TUI with tree view, PR status, diffs, reorder mode, and split mode
 - Submit/update complete stacks with correct PR bases in one command
-- Transactional history operations with `stax undo` and `stax redo`
+- Transactional history operations with `st undo` and `st redo`
 - Freephite-compatible metadata, so existing stacks can be used immediately
 
 ## Start Here
@@ -23,5 +23,8 @@ A modern CLI for stacked Git branches and PRs.
 - Learn stacked-branch flow: [Stacked Branches](concepts/stacked-branches.md)
 - Work interactively in terminal: [Interactive TUI](interface/tui.md)
 - Merge an entire stack safely: [Merge and Cascade](workflows/merge-and-cascade.md)
+- Work on multiple stacks in parallel: [Multi-Worktree](workflows/multi-worktree.md)
+- Run parallel AI sessions in worktree lanes: [Worktree Lanes For AI](workflows/agent-worktrees.md)
 - Recover from risky rewrites: [Undo and Redo](safety/undo-redo.md)
 - Configure auth and naming: [Config Reference](configuration/index.md)
+- Validate and repair stack health: [Stack Health](commands/stack-health.md)

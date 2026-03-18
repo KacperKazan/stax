@@ -2,7 +2,6 @@ use crate::cache::CiCache;
 use crate::config::Config;
 use crate::engine::Stack;
 use crate::git::GitRepo;
-use crate::github::GitHubClient;
 use crate::remote::{self, RemoteInfo};
 use anyhow::Result;
 use colored::{Color, Colorize};
@@ -22,6 +21,7 @@ const COLUMN_COLORS: &[Color] = &[
     Color::BrightMagenta,
     Color::BrightBlue,
 ];
+const LINKED_WORKTREE_GLYPH: &str = "↳";
 
 /// Represents a branch in the display with its column position
 struct DisplayBranch {
@@ -35,6 +35,7 @@ struct BranchStatusJson {
     parent: Option<String>,
     is_current: bool,
     is_trunk: bool,
+    linked_worktree: Option<String>,
     needs_restack: bool,
     pr_number: Option<u64>,
     pr_state: Option<String>,
@@ -133,17 +134,8 @@ pub fn run(
         display_branches.iter().map(|b| b.name.clone()).collect();
     ordered_branches.push(stack.trunk.clone());
 
-    // Load CI cache and refresh if stale (TTL expired)
-    let mut cache = CiCache::load(git_dir);
-    if cache.is_stale() {
-        let fresh_states = fetch_ci_states(&repo, remote_info.as_ref(), &stack, &ordered_branches);
-        for (branch, state) in fresh_states {
-            cache.update(&branch, Some(state), None);
-        }
-        cache.mark_refreshed();
-        cache.cleanup(&ordered_branches);
-        let _ = cache.save(git_dir);
-    }
+    // Load CI cache (refresh happens in `stax ci`)
+    let cache = CiCache::load(git_dir);
 
     // Build CI states from cache
     let ci_states: HashMap<String, String> = ordered_branches
@@ -153,6 +145,12 @@ pub fn run(
 
     let mut branch_statuses: Vec<BranchStatusJson> = Vec::new();
     let mut branch_status_map: HashMap<String, BranchStatusJson> = HashMap::new();
+    let linked_worktrees_by_branch: HashMap<String, String> = repo
+        .list_worktrees()?
+        .into_iter()
+        .filter(|worktree| !worktree.is_main && !worktree.is_prunable)
+        .filter_map(|worktree| worktree.branch.map(|branch| (branch, worktree.name)))
+        .collect();
 
     for name in &ordered_branches {
         let info = stack.branches.get(name);
@@ -198,6 +196,7 @@ pub fn run(
             parent: parent.clone(),
             is_current: name == &current,
             is_trunk: name == &stack.trunk,
+            linked_worktree: linked_worktrees_by_branch.get(name).cloned(),
             needs_restack: info.map(|b| b.needs_restack).unwrap_or(false),
             pr_number,
             pr_state,
@@ -305,6 +304,10 @@ pub fn run(
             info_str.push_str("   "); // Space for alignment when no remote (emoji is 2 cells wide)
         }
 
+        if entry.and_then(|e| e.linked_worktree.as_ref()).is_some() {
+            info_str.push_str(&format!("{} ", LINKED_WORKTREE_GLYPH.bright_cyan()));
+        }
+
         // Color branch names to match their column in the graph
         let branch_color = COLUMN_COLORS[db.column % COLUMN_COLORS.len()];
         if is_current {
@@ -400,6 +403,14 @@ pub fn run(
         trunk_info.push_str(&format!("{} ", "☁️".bright_blue()));
     } else {
         trunk_info.push_str("   "); // Space for alignment when no remote (emoji is 2 cells wide)
+    }
+
+    if branch_status_map
+        .get(&stack.trunk)
+        .and_then(|entry| entry.linked_worktree.as_ref())
+        .is_some()
+    {
+        trunk_info.push_str(&format!("{} ", LINKED_WORKTREE_GLYPH.bright_cyan()));
     }
     // Color trunk name to match column 0
     if is_trunk_current {
@@ -513,46 +524,179 @@ fn collect_display_branches_with_nesting(
     max_column: &mut usize,
     allowed: Option<&HashSet<String>>,
 ) {
-    collect_recursive(stack, branch, base_column, result, max_column, allowed);
-}
-
-fn collect_recursive(
-    stack: &Stack,
-    branch: &str,
-    column: usize,
-    result: &mut Vec<DisplayBranch>,
-    max_column: &mut usize,
-    allowed: Option<&HashSet<String>>,
-) {
-    if allowed.is_some_and(|set| !set.contains(branch)) {
-        return;
+    #[derive(Clone)]
+    struct Frame {
+        branch: String,
+        column: usize,
+        expanded: bool,
     }
 
-    *max_column = (*max_column).max(column);
+    let mut stack_frames = vec![Frame {
+        branch: branch.to_string(),
+        column: base_column,
+        expanded: false,
+    }];
+    let mut visiting = HashSet::new();
+    let mut emitted = HashSet::new();
 
-    if let Some(info) = stack.branches.get(branch) {
-        let mut children: Vec<&String> = info
-            .children
-            .iter()
-            .filter(|c| allowed.is_none_or(|set| set.contains(*c)))
-            .collect();
+    while let Some(frame) = stack_frames.pop() {
+        if allowed.is_some_and(|set| !set.contains(&frame.branch)) {
+            continue;
+        }
 
-        if !children.is_empty() {
-            // Sort children alphabetically (like fp)
+        if frame.expanded {
+            visiting.remove(&frame.branch);
+            if emitted.insert(frame.branch.clone()) {
+                result.push(DisplayBranch {
+                    name: frame.branch,
+                    column: frame.column,
+                });
+            }
+            continue;
+        }
+
+        if emitted.contains(&frame.branch) || !visiting.insert(frame.branch.clone()) {
+            continue;
+        }
+
+        *max_column = (*max_column).max(frame.column);
+        stack_frames.push(Frame {
+            branch: frame.branch.clone(),
+            column: frame.column,
+            expanded: true,
+        });
+
+        if let Some(info) = stack.branches.get(&frame.branch) {
+            let mut children: Vec<&String> = info
+                .children
+                .iter()
+                .filter(|child| allowed.is_none_or(|set| set.contains(*child)))
+                .collect();
+
             children.sort();
 
-            // Each child gets column + index: first child at same column, second at +1, etc.
-            for (i, child) in children.iter().enumerate() {
-                collect_recursive(stack, child, column + i, result, max_column, allowed);
+            for (i, child) in children.into_iter().enumerate().rev() {
+                if emitted.contains(child) || visiting.contains(child) {
+                    continue;
+                }
+
+                stack_frames.push(Frame {
+                    branch: child.clone(),
+                    column: frame.column + i,
+                    expanded: false,
+                });
             }
         }
     }
+}
 
-    // Add current branch after all children are processed (post-order)
-    result.push(DisplayBranch {
-        name: branch.to_string(),
-        column,
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::stack::StackBranch;
+
+    fn branch(parent: Option<&str>, children: Vec<String>) -> StackBranch {
+        StackBranch {
+            name: String::new(),
+            parent: parent.map(str::to_string),
+            children,
+            needs_restack: false,
+            pr_number: None,
+            pr_state: None,
+            pr_is_draft: None,
+        }
+    }
+
+    #[test]
+    fn collect_display_branches_handles_deep_chains_without_recursion() {
+        let depth = 20_000;
+        let mut branches = HashMap::new();
+        let trunk = "main".to_string();
+        branches.insert(
+            trunk.clone(),
+            StackBranch {
+                name: trunk.clone(),
+                parent: None,
+                children: vec!["branch-0".to_string()],
+                needs_restack: false,
+                pr_number: None,
+                pr_state: None,
+                pr_is_draft: None,
+            },
+        );
+
+        for i in 0..depth {
+            let name = format!("branch-{i}");
+            let child = (i + 1 < depth).then(|| format!("branch-{}", i + 1));
+            branches.insert(
+                name.clone(),
+                StackBranch {
+                    name,
+                    parent: Some(if i == 0 {
+                        trunk.clone()
+                    } else {
+                        format!("branch-{}", i - 1)
+                    }),
+                    children: child.into_iter().collect(),
+                    needs_restack: false,
+                    pr_number: None,
+                    pr_state: None,
+                    pr_is_draft: None,
+                },
+            );
+        }
+
+        let stack = Stack { branches, trunk };
+        let mut result = Vec::new();
+        let mut max_column = 0;
+        collect_display_branches_with_nesting(
+            &stack,
+            "branch-0",
+            0,
+            &mut result,
+            &mut max_column,
+            None,
+        );
+
+        assert_eq!(result.len(), depth);
+        assert_eq!(
+            result.first().map(|b| b.name.as_str()),
+            Some("branch-19999")
+        );
+        assert_eq!(result.last().map(|b| b.name.as_str()), Some("branch-0"));
+        assert_eq!(max_column, 0);
+    }
+
+    #[test]
+    fn collect_display_branches_skips_cycles() {
+        let mut branches = HashMap::new();
+        branches.insert(
+            "main".to_string(),
+            StackBranch {
+                name: "main".to_string(),
+                parent: None,
+                children: vec!["a".to_string()],
+                needs_restack: false,
+                pr_number: None,
+                pr_state: None,
+                pr_is_draft: None,
+            },
+        );
+        branches.insert("a".to_string(), branch(Some("main"), vec!["b".to_string()]));
+        branches.insert("b".to_string(), branch(Some("a"), vec!["a".to_string()]));
+
+        let stack = Stack {
+            branches,
+            trunk: "main".to_string(),
+        };
+        let mut result = Vec::new();
+        let mut max_column = 0;
+        collect_display_branches_with_nesting(&stack, "a", 0, &mut result, &mut max_column, None);
+
+        let names: Vec<&str> = result.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["b", "a"]);
+        assert_eq!(max_column, 0);
+    }
 }
 
 /// Get line additions and deletions between parent and branch
@@ -589,60 +733,4 @@ fn get_line_diff_stats(
     }
 
     Some((additions, deletions))
-}
-
-fn fetch_ci_states(
-    repo: &GitRepo,
-    remote_info: Option<&RemoteInfo>,
-    stack: &Stack,
-    branches: &[String],
-) -> HashMap<String, String> {
-    let Some(remote) = remote_info else {
-        return HashMap::new();
-    };
-
-    if Config::github_token().is_none() {
-        return HashMap::new();
-    }
-
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(_) => return HashMap::new(),
-    };
-
-    let client = match rt.block_on(async {
-        GitHubClient::new(remote.owner(), &remote.repo, remote.api_base_url.clone())
-    }) {
-        Ok(client) => client,
-        Err(_) => return HashMap::new(),
-    };
-
-    let mut results = HashMap::new();
-    for branch in branches {
-        let has_pr = stack
-            .branches
-            .get(branch)
-            .and_then(|b| b.pr_number)
-            .is_some();
-
-        if !has_pr {
-            continue;
-        }
-
-        let sha = match repo.branch_commit(branch) {
-            Ok(sha) => sha,
-            Err(_) => continue,
-        };
-
-        let state = rt
-            .block_on(async { client.combined_status_state(&sha).await })
-            .ok()
-            .flatten();
-
-        if let Some(state) = state {
-            results.insert(branch.clone(), state);
-        }
-    }
-
-    results
 }

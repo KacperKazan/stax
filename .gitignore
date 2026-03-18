@@ -4,3 +4,6 @@ Cargo.lock
 *.log
 /site
 /.venv
+/.test-tmp
+/.docker-cache
+.worktrees/

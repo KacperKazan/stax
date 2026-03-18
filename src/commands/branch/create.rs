@@ -20,18 +20,39 @@ pub fn run(
     let config = Config::load()?;
     let current = repo.current_branch()?;
     let parent_branch = from.unwrap_or_else(|| current.clone());
+    let generated_from_message = name.is_none() && message.is_some();
 
     if repo.branch_commit(&parent_branch).is_err() {
         anyhow::bail!("Branch '{}' does not exist", parent_branch);
     }
 
     // Get the branch name from either name or message
-    // When using -m, the message is used for both branch name AND commit message
-    // When using -a (--all), stage changes but only commit if -m is also provided
-    // When neither is provided, launch interactive wizard
-    let (input, commit_message, should_stage) = match (&name, &message) {
-        (Some(n), _) => (n.clone(), None, all),
-        (None, Some(m)) => (m.clone(), Some(m.clone()), true),
+    // When using -m, the message is used for both branch name and commit message.
+    // IMPORTANT: `stax create -m` should commit only already-staged changes.
+    // Use -a/--all for the old explicit "stage everything" behavior.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StageMode {
+        None,
+        ExistingOnly,
+        All,
+    }
+
+    // When neither name nor message is provided, launch interactive wizard.
+    let (input, commit_message, stage_mode) = match (&name, &message) {
+        (Some(n), _) => (
+            n.clone(),
+            None,
+            if all { StageMode::All } else { StageMode::None },
+        ),
+        (None, Some(m)) => (
+            m.clone(),
+            Some(m.clone()),
+            if all {
+                StageMode::All
+            } else {
+                StageMode::ExistingOnly
+            },
+        ),
         (None, None) => {
             // Check if we're in an interactive terminal
             if !Term::stderr().is_term() {
@@ -40,9 +61,17 @@ pub fn run(
                 );
             }
             // Launch interactive wizard
-            let (wizard_name, wizard_msg, wizard_stage) =
+            let (wizard_name, wizard_msg, wizard_stage_all) =
                 run_wizard(repo.workdir()?, &parent_branch)?;
-            (wizard_name, wizard_msg, wizard_stage)
+            (
+                wizard_name,
+                wizard_msg,
+                if wizard_stage_all {
+                    StageMode::All
+                } else {
+                    StageMode::None
+                },
+            )
         }
     };
 
@@ -51,34 +80,9 @@ pub fn run(
         Some(_) => config.format_branch_name_with_prefix_override(&input, prefix.as_deref()),
         None => config.format_branch_name(&input),
     };
-
-    // Check for branch name conflicts (Git doesn't allow both "foo" and "foo/bar")
-    let existing_branches = repo.list_branches().unwrap_or_default();
-    for existing in &existing_branches {
-        // Check if new branch would be a child path of existing (e.g., creating "foo/bar" when "foo" exists)
-        if branch_name.starts_with(&format!("{}/", existing)) {
-            bail!(
-                "Cannot create '{}': branch '{}' already exists.\n\
-                 Git doesn't allow a branch and its sub-path to coexist.\n\
-                 Either delete '{}' first, or use a different name like '{}-ui'.",
-                branch_name,
-                existing,
-                existing,
-                existing
-            );
-        }
-        // Check if existing branch is a child path of new (e.g., creating "foo" when "foo/bar" exists)
-        if existing.starts_with(&format!("{}/", branch_name)) {
-            bail!(
-                "Cannot create '{}': branch '{}' already exists.\n\
-                 Git doesn't allow a branch and its sub-path to coexist.\n\
-                 Either delete '{}' first, or use a different name.",
-                branch_name,
-                existing,
-                existing
-            );
-        }
-    }
+    let existing_branches = repo.list_branches()?;
+    let branch_name =
+        resolve_branch_name_conflicts(&branch_name, &existing_branches, generated_from_message)?;
 
     // Create the branch
     if parent_branch == current {
@@ -116,23 +120,27 @@ pub fn run(
         parent_branch.blue()
     );
 
-    // Stage changes if -a or -m was used or wizard selected it
-    if should_stage {
+    // Stage/commit behavior:
+    // - StageMode::All => explicit stage all (`-a` or wizard choice)
+    // - StageMode::ExistingOnly => keep current index as-is (used by `-m` default)
+    // - StageMode::None => no staging/committing changes
+    if stage_mode != StageMode::None {
         let workdir = repo.workdir()?;
 
-        // Stage all changes (git add -A)
-        let add_status = Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(workdir)
-            .status()?;
+        if stage_mode == StageMode::All {
+            let add_status = Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(workdir)
+                .status()?;
 
-        if !add_status.success() {
-            bail!("Failed to stage changes");
+            if !add_status.success() {
+                bail!("Failed to stage changes");
+            }
         }
 
         // Only commit if -m was provided
         if let Some(msg) = commit_message {
-            // Check if there are changes to commit
+            // Check if there are staged changes to commit
             let diff_output = Command::new("git")
                 .args(["diff", "--cached", "--quiet"])
                 .current_dir(workdir)
@@ -153,12 +161,95 @@ pub fn run(
             } else {
                 println!("{}", "No changes to commit".dimmed());
             }
-        } else {
+        } else if stage_mode == StageMode::All {
             println!("{}", "Changes staged".dimmed());
         }
     }
 
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BranchNameConflict<'a> {
+    Exact(&'a str),
+    ExistingIsAncestor(&'a str),
+    ExistingIsDescendant(&'a str),
+}
+
+fn resolve_branch_name_conflicts(
+    branch_name: &str,
+    existing_branches: &[String],
+    generated_from_message: bool,
+) -> Result<String> {
+    match detect_branch_name_conflict(branch_name, existing_branches) {
+        None => Ok(branch_name.to_string()),
+        Some(BranchNameConflict::Exact(_) | BranchNameConflict::ExistingIsDescendant(_))
+            if generated_from_message =>
+        {
+            for suffix in 2..1000 {
+                let candidate = append_branch_suffix(branch_name, suffix);
+                if detect_branch_name_conflict(&candidate, existing_branches).is_none() {
+                    return Ok(candidate);
+                }
+            }
+
+            bail!(
+                "Cannot create a unique branch name from '{}'. Too many similarly named branches already exist.",
+                branch_name
+            );
+        }
+        Some(conflict) => bail!("{}", branch_name_conflict_message(branch_name, conflict)),
+    }
+}
+
+fn detect_branch_name_conflict<'a>(
+    branch_name: &str,
+    existing_branches: &'a [String],
+) -> Option<BranchNameConflict<'a>> {
+    for existing in existing_branches {
+        if branch_name == existing {
+            return Some(BranchNameConflict::Exact(existing));
+        }
+
+        if branch_name.starts_with(&format!("{}/", existing)) {
+            return Some(BranchNameConflict::ExistingIsAncestor(existing));
+        }
+
+        if existing.starts_with(&format!("{}/", branch_name)) {
+            return Some(BranchNameConflict::ExistingIsDescendant(existing));
+        }
+    }
+
+    None
+}
+
+fn branch_name_conflict_message(branch_name: &str, conflict: BranchNameConflict<'_>) -> String {
+    match conflict {
+        BranchNameConflict::Exact(existing) => format!(
+            "Cannot create '{}': branch '{}' already exists.\n\
+             Use `st checkout {}` or choose a different name.",
+            branch_name, existing, existing
+        ),
+        BranchNameConflict::ExistingIsAncestor(existing) => format!(
+            "Cannot create '{}': branch '{}' already exists.\n\
+             Git doesn't allow a branch and its sub-path to coexist.\n\
+             Either delete '{}' first, or use a different name like '{}-ui'.",
+            branch_name, existing, existing, existing
+        ),
+        BranchNameConflict::ExistingIsDescendant(existing) => format!(
+            "Cannot create '{}': branch '{}' already exists.\n\
+             Git doesn't allow a branch and its sub-path to coexist.\n\
+             Either delete '{}' first, or use a different name.",
+            branch_name, existing, existing
+        ),
+    }
+}
+
+fn append_branch_suffix(branch_name: &str, suffix: usize) -> String {
+    match branch_name.rsplit_once('/') {
+        Some((prefix, leaf)) => format!("{}/{}-{}", prefix, leaf, suffix),
+        None => format!("{}-{}", branch_name, suffix),
+    }
 }
 
 /// Interactive wizard for branch creation when no arguments provided

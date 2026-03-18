@@ -1,15 +1,36 @@
+use crate::commands::restack_conflict::{print_restack_conflict, RestackConflictContext};
+use crate::commands::restack_parent::normalize_scope_parents_for_restack;
 use crate::engine::{BranchMetadata, Stack};
 use crate::git::{GitRepo, RebaseResult};
 use crate::ops::receipt::{OpKind, PlanSummary};
 use crate::ops::tx::{self, Transaction};
+use crate::progress::LiveTimer;
 use anyhow::Result;
 use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Confirm};
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::Command;
 
-pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitAfterRestack {
+    Ask,
+    Yes,
+    No,
+}
+
+pub fn run(
+    all: bool,
+    r#continue: bool,
+    dry_run: bool,
+    yes: bool,
+    quiet: bool,
+    auto_stash_pop: bool,
+    submit_after: SubmitAfterRestack,
+) -> Result<()> {
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
-    let stack = Stack::load(&repo)?;
+    let mut stack = Stack::load(&repo)?;
 
     if r#continue {
         crate::commands::continue_cmd::run()?;
@@ -71,6 +92,11 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
         });
     }
 
+    let normalized = normalize_scope_parents_for_restack(&repo, &scope_branches, quiet)?;
+    if normalized > 0 {
+        stack = Stack::load(&repo)?;
+    }
+
     let branches_to_restack = branches_needing_restack(&stack, &scope_branches);
 
     if branches_to_restack.is_empty() {
@@ -81,6 +107,63 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
             repo.stash_pop()?;
         }
         return Ok(());
+    }
+
+    // Predict conflicts before proceeding
+    if !r#continue {
+        let timer = LiveTimer::maybe_new(!quiet, "Checking for conflicts...");
+        let branch_parent_pairs: Vec<(String, String)> = branches_to_restack
+            .iter()
+            .filter_map(|b| {
+                BranchMetadata::read(repo.inner(), b)
+                    .ok()
+                    .flatten()
+                    .map(|m| (b.clone(), m.parent_branch_name.clone()))
+            })
+            .collect();
+        let predictions = repo.predict_restack_conflicts(&branch_parent_pairs);
+
+        if predictions.is_empty() {
+            LiveTimer::maybe_finish_ok(timer, "no conflicts predicted");
+        } else {
+            LiveTimer::maybe_finish_warn(
+                timer,
+                &format!("{} branch(es) with conflicts", predictions.len()),
+            );
+            println!();
+            for p in &predictions {
+                println!(
+                    "  {} {} → {}",
+                    "✗".red(),
+                    p.branch.yellow().bold(),
+                    p.onto.dimmed()
+                );
+                for file in &p.conflicting_files {
+                    println!("    {} {}", "│".dimmed(), file.red());
+                }
+            }
+            println!();
+        }
+
+        if dry_run {
+            if stashed {
+                repo.stash_pop()?;
+            }
+            return Ok(());
+        }
+
+        if !predictions.is_empty() && !yes {
+            let confirm = Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt("Conflicts predicted. Continue with restack?")
+                .default(true)
+                .interact()?;
+            if !confirm {
+                if stashed {
+                    repo.stash_pop()?;
+                }
+                return Ok(());
+            }
+        }
     }
 
     let branch_word = if scope_branches.len() == 1 {
@@ -114,7 +197,7 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
 
     let mut summary: Vec<(String, String)> = Vec::new();
 
-    for branch in &scope_branches {
+    for (index, branch) in scope_branches.iter().enumerate() {
         let live_stack = Stack::load(&repo)?;
         let needs_restack = live_stack
             .branches
@@ -131,16 +214,19 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
             None => continue,
         };
 
-        if !quiet {
-            println!(
-                "  {} onto {}",
-                branch.white(),
-                meta.parent_branch_name.blue()
-            );
-        }
+        let restack_timer = LiveTimer::maybe_new(
+            !quiet,
+            &format!("{} onto {}", branch, meta.parent_branch_name),
+        );
 
-        // Rebase onto parent in the branch's own worktree when needed.
-        match repo.rebase_branch_onto(branch, &meta.parent_branch_name, auto_stash_pop)? {
+        // Rebase using provenance-aware upstream inference to avoid replaying
+        // already-integrated commits after squash/cherry-pick merges.
+        match repo.rebase_branch_onto_with_provenance(
+            branch,
+            &meta.parent_branch_name,
+            &meta.parent_branch_revision,
+            auto_stash_pop,
+        )? {
             RebaseResult::Success => {
                 // Update metadata with new parent revision
                 let new_parent_rev = repo.branch_commit(&meta.parent_branch_name)?;
@@ -153,20 +239,31 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
                 // Record the after-OID for this branch
                 tx.record_after(&repo, branch)?;
 
-                if !quiet {
-                    println!("    {}", "✓ done".green());
-                }
+                LiveTimer::maybe_finish_ok(restack_timer, "done");
                 summary.push((branch.clone(), "ok".to_string()));
             }
             RebaseResult::Conflict => {
-                if !quiet {
-                    println!("    {}", "✗ conflict".red());
-                    println!();
-                    println!("{}", "Resolve conflicts and run:".yellow());
-                    println!("  {}", "stax continue".cyan());
-                    println!("  {}", "stax restack --continue".cyan());
-                }
-                if stashed && !quiet {
+                LiveTimer::maybe_finish_err(restack_timer, "conflict");
+                let completed_branches: Vec<String> = summary
+                    .iter()
+                    .filter(|(_, status)| status == "ok")
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                print_restack_conflict(
+                    &repo,
+                    &RestackConflictContext {
+                        branch,
+                        parent_branch: &meta.parent_branch_name,
+                        completed_branches: &completed_branches,
+                        remaining_branches: scope_branches.len().saturating_sub(index + 1),
+                        continue_commands: &[
+                            "stax resolve",
+                            "stax continue",
+                            "stax restack --continue",
+                        ],
+                    },
+                );
+                if stashed {
                     println!("{}", "Stash kept to avoid conflicts.".yellow());
                 }
                 summary.push((branch.clone(), "conflict".to_string()));
@@ -200,13 +297,22 @@ pub fn run(all: bool, r#continue: bool, quiet: bool, auto_stash_pop: bool) -> Re
     }
 
     // Check for merged branches and offer to delete them
-    cleanup_merged_branches(&repo, quiet)?;
+    cleanup_merged_branches(&repo, quiet, yes)?;
 
     if stashed {
         repo.stash_pop()?;
         if !quiet {
             println!("{}", "✓ Restored stashed changes.".green());
         }
+    }
+
+    let should_submit = should_submit_after_restack(&summary, quiet, submit_after)?;
+
+    // Release libgit2 handles from restack before opening a fresh repo in submit.
+    drop(repo);
+
+    if should_submit {
+        submit_after_restack(quiet)?;
     }
 
     Ok(())
@@ -227,11 +333,12 @@ fn branches_needing_restack(stack: &Stack, scope: &[String]) -> Vec<String> {
 }
 
 /// Check for merged branches and prompt to delete each one
-fn cleanup_merged_branches(repo: &GitRepo, quiet: bool) -> Result<()> {
+fn cleanup_merged_branches(repo: &GitRepo, quiet: bool, auto_confirm: bool) -> Result<()> {
     if quiet {
         return Ok(());
     }
 
+    let workdir = repo.workdir()?;
     let merged = repo.merged_branches()?;
 
     if merged.is_empty() {
@@ -254,23 +361,148 @@ fn cleanup_merged_branches(repo: &GitRepo, quiet: bool) -> Result<()> {
     );
 
     for branch in &merged {
-        let confirm = Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(format!("Delete '{}'?", branch.yellow()))
-            .default(true)
-            .interact()?;
+        let live_stack = Stack::load(repo)?;
+        let recorded_parent_branch = live_stack
+            .branches
+            .get(branch)
+            .and_then(|b| b.parent.clone())
+            .unwrap_or_else(|| live_stack.trunk.clone());
+        let parent_branch = if repo.branch_commit(&recorded_parent_branch).is_ok() {
+            recorded_parent_branch.clone()
+        } else if recorded_parent_branch != live_stack.trunk
+            && repo.branch_commit(&live_stack.trunk).is_ok()
+        {
+            live_stack.trunk.clone()
+        } else {
+            recorded_parent_branch.clone()
+        };
+
+        let confirm = if auto_confirm {
+            true
+        } else {
+            Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt(format!("Delete '{}'?", branch.yellow()))
+                .default(true)
+                .interact()?
+        };
 
         if confirm {
-            // Delete the branch
-            repo.delete_branch(branch, true)?;
+            let children: Vec<String> = live_stack
+                .branches
+                .iter()
+                .filter(|(_, info)| info.parent.as_deref() == Some(branch))
+                .map(|(name, _)| name.clone())
+                .collect();
 
-            // Delete metadata if it exists
-            let _ = BranchMetadata::delete(repo.inner(), branch);
+            if !children.is_empty() && repo.branch_commit(&parent_branch).is_err() {
+                println!(
+                    "  {} {}",
+                    "⚠".yellow(),
+                    format!(
+                        "Skipped deleting {}: couldn't resolve local fallback parent '{}'.",
+                        branch, parent_branch
+                    )
+                    .dimmed()
+                );
+                continue;
+            }
 
-            println!(
-                "  {} {}",
-                "✓".green(),
-                format!("Deleted {}", branch).dimmed()
-            );
+            let merged_branch_tip = repo.branch_commit(branch).ok();
+            for child in &children {
+                if let Some(child_meta) = BranchMetadata::read(repo.inner(), child)? {
+                    let old_parent_boundary = merged_branch_tip
+                        .clone()
+                        .unwrap_or_else(|| child_meta.parent_branch_revision.clone());
+                    let updated_meta = BranchMetadata {
+                        parent_branch_name: parent_branch.clone(),
+                        parent_branch_revision: old_parent_boundary,
+                        ..child_meta
+                    };
+                    updated_meta.write(repo.inner(), child)?;
+                    println!(
+                        "  {} {}",
+                        "↪".cyan(),
+                        format!("Reparented {} → {}", child, parent_branch).dimmed()
+                    );
+                }
+            }
+
+            let branch_existed_before = local_branch_exists(workdir, branch);
+            let delete_output = if branch_existed_before {
+                Some(
+                    Command::new("git")
+                        .args(["branch", "-D", branch])
+                        .current_dir(workdir)
+                        .output(),
+                )
+            } else {
+                None
+            };
+
+            let (local_deleted, local_worktree_blocked) = match delete_output {
+                Some(Ok(out)) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                    (out.status.success(), stderr.contains("used by worktree"))
+                }
+                Some(Err(_)) | None => (false, false),
+            };
+
+            let local_still_exists = local_branch_exists(workdir, branch);
+            let metadata_deleted = if !local_still_exists {
+                let _ = BranchMetadata::delete(repo.inner(), branch);
+                true
+            } else {
+                false
+            };
+
+            if local_deleted {
+                println!(
+                    "  {} {}",
+                    "✓".green(),
+                    format!("Deleted {}", branch).dimmed()
+                );
+            } else if !branch_existed_before || !local_still_exists {
+                println!(
+                    "  {} {}",
+                    "✓".green(),
+                    format!("{} already absent locally", branch).dimmed()
+                );
+                if metadata_deleted {
+                    println!(
+                        "  {} {}",
+                        "↷".cyan(),
+                        format!("Removed metadata for {}", branch).dimmed()
+                    );
+                }
+            } else if local_worktree_blocked {
+                println!(
+                    "  {} {}",
+                    "⚠".yellow(),
+                    format!(
+                        "Kept {}: branch is checked out in another worktree.",
+                        branch
+                    )
+                    .dimmed()
+                );
+                println!(
+                    "  {} {}",
+                    "↷".yellow(),
+                    "Metadata kept because the local branch still exists.".dimmed()
+                );
+            } else {
+                println!(
+                    "  {} {}",
+                    "○".dimmed(),
+                    format!("Skipped {}", branch).dimmed()
+                );
+                if !metadata_deleted {
+                    println!(
+                        "  {} {}",
+                        "↷".yellow(),
+                        "Metadata kept because the local branch still exists.".dimmed()
+                    );
+                }
+            }
         } else {
             println!(
                 "  {} {}",
@@ -279,6 +511,74 @@ fn cleanup_merged_branches(repo: &GitRepo, quiet: bool) -> Result<()> {
             );
         }
     }
+
+    Ok(())
+}
+
+fn local_branch_exists(workdir: &Path, branch: &str) -> bool {
+    let local_ref = format!("refs/heads/{}", branch);
+    Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", &local_ref])
+        .current_dir(workdir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn should_submit_after_restack(
+    summary: &[(String, String)],
+    quiet: bool,
+    submit_after: SubmitAfterRestack,
+) -> Result<bool> {
+    // Offer submit only if at least one branch was successfully rebased.
+    if !summary.iter().any(|(_, status)| status == "ok") {
+        return Ok(false);
+    }
+
+    let should_submit = match submit_after {
+        SubmitAfterRestack::Yes => true,
+        SubmitAfterRestack::No => false,
+        SubmitAfterRestack::Ask => {
+            if quiet || !std::io::stdin().is_terminal() {
+                return Ok(false);
+            }
+
+            println!();
+            Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt("Submit stack now (`stax ss`)?")
+                .default(true)
+                .interact()?
+        }
+    };
+
+    Ok(should_submit)
+}
+
+fn submit_after_restack(quiet: bool) -> Result<()> {
+    if !quiet {
+        println!();
+    }
+
+    crate::commands::submit::run(
+        crate::commands::submit::SubmitScope::Stack,
+        false,  // draft
+        false,  // no_pr
+        false,  // no_fetch
+        false,  // force
+        true,   // yes
+        true,   // no_prompt
+        vec![], // reviewers
+        vec![], // labels
+        vec![], // assignees
+        quiet,
+        false, // open
+        false, // verbose
+        None,  // template
+        false, // no_template
+        false, // edit
+        false, // ai_body
+        false, // rerequest_review
+    )?;
 
     Ok(())
 }

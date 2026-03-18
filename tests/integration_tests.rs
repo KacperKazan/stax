@@ -5,13 +5,48 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Get path to compiled binary (built by cargo test)
 fn stax_bin() -> &'static str {
     env!("CARGO_BIN_EXE_stax")
+}
+
+/// Create temporary directories in STAX_TEST_TMPDIR when set.
+///
+/// This keeps test repos off slower default temp paths on some macOS setups.
+fn test_tempdir() -> TempDir {
+    if let Ok(root) = std::env::var("STAX_TEST_TMPDIR") {
+        let root_path = Path::new(&root);
+        fs::create_dir_all(root_path).expect("Failed to create STAX_TEST_TMPDIR");
+        TempDir::new_in(root_path).expect("Failed to create temp dir in STAX_TEST_TMPDIR")
+    } else {
+        TempDir::new().expect("Failed to create temp dir")
+    }
+}
+
+fn sanitized_stax_command() -> Command {
+    let mut cmd = Command::new(stax_bin());
+    let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    // Keep tests hermetic and avoid accidentally hitting real GitHub APIs.
+    cmd.env_remove("GITHUB_TOKEN")
+        .env_remove("STAX_GITHUB_TOKEN")
+        .env_remove("STAX_SHELL_INTEGRATION")
+        .env_remove("GH_TOKEN")
+        .env("GIT_CONFIG_GLOBAL", null_path)
+        .env("GIT_CONFIG_SYSTEM", null_path)
+        .env("STAX_DISABLE_UPDATE_CHECK", "1");
+    cmd
+}
+
+fn hermetic_git_command() -> Command {
+    let mut cmd = Command::new("git");
+    let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.env("GIT_CONFIG_GLOBAL", null_path)
+        .env("GIT_CONFIG_SYSTEM", null_path);
+    cmd
 }
 
 /// A test repository that creates a temporary git repo with proper initialization
@@ -25,24 +60,24 @@ struct TestRepo {
 impl TestRepo {
     /// Create a new test repository with git init and an initial commit on main
     fn new() -> Self {
-        let dir = TempDir::new().expect("Failed to create temp dir");
+        let dir = test_tempdir();
         let path = dir.path();
 
         // Initialize git repo
-        Command::new("git")
+        hermetic_git_command()
             .args(["init", "-b", "main"])
             .current_dir(path)
             .output()
             .expect("Failed to init git repo");
 
         // Configure git user for commits
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.email", "test@test.com"])
             .current_dir(path)
             .output()
             .expect("Failed to set git email");
 
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.name", "Test User"])
             .current_dir(path)
             .output()
@@ -52,13 +87,13 @@ impl TestRepo {
         let readme = path.join("README.md");
         fs::write(&readme, "# Test Repo\n").expect("Failed to write README");
 
-        Command::new("git")
+        hermetic_git_command()
             .args(["add", "-A"])
             .current_dir(path)
             .output()
             .expect("Failed to stage files");
 
-        Command::new("git")
+        hermetic_git_command()
             .args(["commit", "-m", "Initial commit"])
             .current_dir(path)
             .output()
@@ -75,15 +110,15 @@ impl TestRepo {
         let mut repo = Self::new();
 
         // Create a bare repo to act as "origin"
-        let remote_dir = TempDir::new().expect("Failed to create remote dir");
-        Command::new("git")
+        let remote_dir = test_tempdir();
+        hermetic_git_command()
             .args(["init", "--bare"])
             .current_dir(remote_dir.path())
             .output()
             .expect("Failed to init bare repo");
 
         // Add it as origin
-        Command::new("git")
+        hermetic_git_command()
             .args([
                 "remote",
                 "add",
@@ -95,7 +130,7 @@ impl TestRepo {
             .expect("Failed to add remote");
 
         // Push main to origin
-        Command::new("git")
+        hermetic_git_command()
             .args(["push", "-u", "origin", "main"])
             .current_dir(repo.path())
             .output()
@@ -116,27 +151,27 @@ impl TestRepo {
         let remote_path = self.remote_path().expect("No remote configured");
 
         // Create a temp clone
-        let clone_dir = TempDir::new().expect("Failed to create clone dir");
-        Command::new("git")
+        let clone_dir = test_tempdir();
+        hermetic_git_command()
             .args(["clone", remote_path.to_str().unwrap(), "."])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to clone remote");
 
         // Ensure we have a local main branch even if remote HEAD isn't set
-        Command::new("git")
+        hermetic_git_command()
             .args(["checkout", "-B", "main", "origin/main"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to checkout main");
 
         // Configure git user
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.email", "other@test.com"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to set git email");
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.name", "Other User"])
             .current_dir(clone_dir.path())
             .output()
@@ -144,19 +179,19 @@ impl TestRepo {
 
         // Create file and commit
         fs::write(clone_dir.path().join(filename), content).expect("Failed to write file");
-        Command::new("git")
+        hermetic_git_command()
             .args(["add", "-A"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to stage");
-        Command::new("git")
+        hermetic_git_command()
             .args(["commit", "-m", message])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to commit");
 
         // Push back to origin
-        Command::new("git")
+        hermetic_git_command()
             .args(["push", "origin", "main"])
             .current_dir(clone_dir.path())
             .output()
@@ -168,40 +203,40 @@ impl TestRepo {
         let remote_path = self.remote_path().expect("No remote configured");
 
         // Create a temp clone
-        let clone_dir = TempDir::new().expect("Failed to create clone dir");
-        Command::new("git")
+        let clone_dir = test_tempdir();
+        hermetic_git_command()
             .args(["clone", remote_path.to_str().unwrap(), "."])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to clone remote");
 
         // Ensure we have a local main branch even if remote HEAD isn't set
-        Command::new("git")
+        hermetic_git_command()
             .args(["checkout", "-B", "main", "origin/main"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to checkout main");
 
         // Configure git user
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.email", "merger@test.com"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to set git email");
-        Command::new("git")
+        hermetic_git_command()
             .args(["config", "user.name", "Merger"])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to set git name");
 
         // Fetch the branch and merge
-        Command::new("git")
+        hermetic_git_command()
             .args(["fetch", "origin", branch])
             .current_dir(clone_dir.path())
             .output()
             .expect("Failed to fetch branch");
 
-        Command::new("git")
+        hermetic_git_command()
             .args([
                 "merge",
                 &format!("origin/{}", branch),
@@ -214,7 +249,7 @@ impl TestRepo {
             .expect("Failed to merge branch");
 
         // Push to origin
-        Command::new("git")
+        hermetic_git_command()
             .args(["push", "origin", "main"])
             .current_dir(clone_dir.path())
             .output()
@@ -223,7 +258,7 @@ impl TestRepo {
 
     /// List remote branches
     fn list_remote_branches(&self) -> Vec<String> {
-        let output = Command::new("git")
+        let output = hermetic_git_command()
             .args(["ls-remote", "--heads", "origin"])
             .current_dir(self.path())
             .output()
@@ -254,7 +289,7 @@ impl TestRepo {
 
     /// Run a stax command in this repository
     fn run_stax(&self, args: &[&str]) -> Output {
-        Command::new(stax_bin())
+        sanitized_stax_command()
             .args(args)
             .current_dir(self.path())
             .output()
@@ -282,13 +317,13 @@ impl TestRepo {
 
     /// Create a commit with all staged changes
     fn commit(&self, message: &str) {
-        Command::new("git")
+        hermetic_git_command()
             .args(["add", "-A"])
             .current_dir(self.path())
             .output()
             .expect("Failed to stage files");
 
-        Command::new("git")
+        hermetic_git_command()
             .args(["commit", "-m", message])
             .current_dir(self.path())
             .output()
@@ -297,7 +332,7 @@ impl TestRepo {
 
     /// Get the current branch name
     fn current_branch(&self) -> String {
-        let output = Command::new("git")
+        let output = hermetic_git_command()
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(self.path())
             .output()
@@ -308,7 +343,7 @@ impl TestRepo {
 
     /// Get list of all branches
     fn list_branches(&self) -> Vec<String> {
-        let output = Command::new("git")
+        let output = hermetic_git_command()
             .args(["branch", "--format=%(refname:short)"])
             .current_dir(self.path())
             .output()
@@ -322,7 +357,7 @@ impl TestRepo {
 
     /// Get the commit SHA for a branch (or HEAD if branch is empty)
     fn get_commit_sha(&self, reference: &str) -> String {
-        let output = Command::new("git")
+        let output = hermetic_git_command()
             .args(["rev-parse", reference])
             .current_dir(self.path())
             .output()
@@ -338,11 +373,33 @@ impl TestRepo {
 
     /// Run a raw git command
     fn git(&self, args: &[&str]) -> Output {
-        Command::new("git")
+        hermetic_git_command()
             .args(args)
             .current_dir(self.path())
             .output()
             .expect("Failed to run git command")
+    }
+
+    /// Create a two-branch stack where the parent restacks cleanly and the child conflicts.
+    fn create_restack_progress_conflict_scenario(&self) -> (String, String) {
+        self.run_stax(&["bc", "progress-parent"]);
+        let parent = self.current_branch();
+        self.create_file("parent.txt", "parent content\n");
+        self.commit("Parent commit");
+
+        self.run_stax(&["bc", "progress-child"]);
+        let child = self.current_branch();
+        self.create_file("conflict.txt", "child content\n");
+        self.commit("Child conflict commit");
+
+        self.run_stax(&["t"]);
+        self.create_file("main-update.txt", "main update\n");
+        self.create_file("conflict.txt", "main content\n");
+        self.commit("Main conflict commit");
+
+        self.run_stax(&["checkout", &child]);
+
+        (parent, child)
     }
 }
 
@@ -367,7 +424,7 @@ fn list_remote_heads(repo: &TestRepo) -> Vec<String> {
         .remote_path()
         .expect("Expected remote path for repository with origin");
 
-    let output = Command::new("git")
+    let output = hermetic_git_command()
         .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
         .current_dir(remote_path)
         .output()
@@ -447,6 +504,38 @@ fn test_branch_create_with_message() {
 }
 
 #[test]
+fn test_branch_create_with_message_uses_unique_suffix_on_collision() {
+    let repo = TestRepo::new();
+
+    let output = repo.run_stax(&["bc", "-m", "Add new feature"]);
+    assert!(
+        output.status.success(),
+        "Failed first create: {}",
+        TestRepo::stderr(&output)
+    );
+    let first_branch = repo.current_branch();
+
+    let output = repo.run_stax(&["bc", "-m", "Add new feature"]);
+    assert!(
+        output.status.success(),
+        "Failed second create: {}",
+        TestRepo::stderr(&output)
+    );
+    let second_branch = repo.current_branch();
+
+    assert_ne!(first_branch, second_branch);
+    assert!(
+        second_branch.ends_with("-2") && second_branch.to_lowercase().contains("new-feature"),
+        "Expected suffixed branch name, got: {}",
+        second_branch
+    );
+
+    let branches = repo.list_branches();
+    assert!(branches.iter().any(|b| b == &first_branch));
+    assert!(branches.iter().any(|b| b == &second_branch));
+}
+
+#[test]
 fn test_branch_create_from_another_branch() {
     let repo = TestRepo::new();
 
@@ -492,6 +581,24 @@ fn test_branch_create_nested() {
     assert!(repo.find_branch_containing("feature-1").is_some());
     assert!(repo.find_branch_containing("feature-2").is_some());
     assert!(repo.find_branch_containing("feature-3").is_some());
+}
+
+#[test]
+fn test_branch_create_exact_name_conflict_has_clear_error() {
+    let repo = TestRepo::new();
+
+    let output = repo.run_stax(&["bc", "feature-1"]);
+    assert!(output.status.success());
+
+    let output = repo.run_stax(&["bc", "feature-1"]);
+    assert!(!output.status.success());
+
+    let stderr = TestRepo::stderr(&output);
+    assert!(
+        stderr.contains("already exists") && stderr.contains("Use `st checkout "),
+        "Expected exact-conflict guidance, got: {}",
+        stderr
+    );
 }
 
 #[test]
@@ -657,6 +764,63 @@ fn test_status_json_output() {
         "Expected branch containing feature-1 in branches: {:?}",
         branches
     );
+}
+
+#[test]
+fn test_status_marks_branches_checked_out_in_linked_worktrees() {
+    let repo = TestRepo::new();
+
+    repo.run_stax(&["bc", "feature-1"]);
+    let branch_name = repo.current_branch();
+    repo.run_stax(&["t"]);
+
+    let worktree_path = repo.path().join("feature-1-wt");
+    let git_output = repo.git(&[
+        "worktree",
+        "add",
+        worktree_path.to_str().expect("utf8 worktree path"),
+        &branch_name,
+    ]);
+    assert!(
+        git_output.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&git_output.stderr)
+    );
+
+    let output = repo.run_stax(&["status"]);
+    assert!(
+        output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    let stdout = TestRepo::stdout(&output);
+    let line = stdout
+        .lines()
+        .find(|line| line.contains(&branch_name))
+        .expect("Expected branch in status output");
+    assert!(
+        line.contains("↳"),
+        "Expected linked worktree glyph in status output line: {}",
+        line
+    );
+
+    let json_output = repo.run_stax(&["status", "--json"]);
+    assert!(
+        json_output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&json_output)
+    );
+
+    let json: Value =
+        serde_json::from_str(&TestRepo::stdout(&json_output)).expect("Invalid JSON output");
+    let branch = json["branches"]
+        .as_array()
+        .expect("branches array")
+        .iter()
+        .find(|entry| entry["name"] == branch_name)
+        .expect("branch entry");
+    assert_eq!(branch["linked_worktree"], "feature-1-wt");
 }
 
 #[test]
@@ -1130,6 +1294,237 @@ fn test_restack_after_parent_change() {
 }
 
 #[test]
+fn test_restack_auto_normalizes_squash_merged_parent() {
+    let repo = TestRepo::new();
+
+    // Build stack: main -> parent -> child
+    repo.run_stax(&["bc", "restack-parent"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent 1\n");
+    repo.commit("Parent commit 1");
+
+    repo.run_stax(&["bc", "restack-child"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child change\n");
+    repo.commit("Child commit");
+
+    // Squash-merge parent into main, so parent is merged-equivalent but not an ancestor.
+    repo.run_stax(&["t"]);
+    let squash = repo.git(&["merge", "--squash", &parent]);
+    assert!(
+        squash.status.success(),
+        "Failed squash merge: {}",
+        TestRepo::stderr(&squash)
+    );
+    repo.commit("Squash merge parent");
+
+    repo.run_stax(&["checkout", &child]);
+    let output = repo.run_stax(&["restack", "--quiet"]);
+    assert!(
+        output.status.success(),
+        "restack failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let metadata_ref = format!("refs/branch-metadata/{}", child);
+    let metadata_output = repo.git(&["show", &metadata_ref]);
+    assert!(
+        metadata_output.status.success(),
+        "Failed to read metadata: {}",
+        TestRepo::stderr(&metadata_output)
+    );
+    let metadata: Value =
+        serde_json::from_str(&TestRepo::stdout(&metadata_output)).expect("Invalid JSON metadata");
+    assert_eq!(
+        metadata["parentBranchName"], "main",
+        "Expected child to be reparented to trunk, metadata was: {}",
+        metadata
+    );
+
+    let count_output = repo.git(&["rev-list", "--count", &format!("main..{}", child)]);
+    assert!(count_output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&count_output.stdout).trim(),
+        "1",
+        "Expected child to retain only novel commits after restack"
+    );
+}
+
+#[test]
+fn test_restack_auto_normalizes_squash_merged_parent_after_trunk_advances() {
+    let repo = TestRepo::new();
+
+    // Build stack: main -> parent -> child
+    repo.run_stax(&["bc", "restack-parent-advanced"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent 1\n");
+    repo.commit("Parent commit 1");
+
+    repo.run_stax(&["bc", "restack-child-advanced"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child change\n");
+    repo.commit("Child commit");
+
+    // Squash-merge parent into main.
+    repo.run_stax(&["t"]);
+    let squash = repo.git(&["merge", "--squash", &parent]);
+    assert!(
+        squash.status.success(),
+        "Failed squash merge: {}",
+        TestRepo::stderr(&squash)
+    );
+    repo.commit("Squash merge parent");
+
+    // Advance trunk with unrelated work after the squash merge.
+    repo.create_file("main-later.txt", "later trunk work\n");
+    repo.commit("Later trunk commit");
+
+    repo.run_stax(&["checkout", &child]);
+    let output = repo.run_stax(&["restack", "--quiet"]);
+    assert!(
+        output.status.success(),
+        "restack failed after trunk advanced\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let metadata_ref = format!("refs/branch-metadata/{}", child);
+    let metadata_output = repo.git(&["show", &metadata_ref]);
+    assert!(
+        metadata_output.status.success(),
+        "Failed to read metadata: {}",
+        TestRepo::stderr(&metadata_output)
+    );
+    let metadata: Value =
+        serde_json::from_str(&TestRepo::stdout(&metadata_output)).expect("Invalid JSON metadata");
+    assert_eq!(
+        metadata["parentBranchName"], "main",
+        "Expected child to be reparented to trunk after squash merge, metadata was: {}",
+        metadata
+    );
+
+    let count_output = repo.git(&["rev-list", "--count", &format!("main..{}", child)]);
+    assert!(count_output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&count_output.stdout).trim(),
+        "1",
+        "Expected child to retain only novel commits after restack even when trunk advanced"
+    );
+}
+
+#[test]
+fn test_restack_auto_normalizes_missing_parent() {
+    let repo = TestRepo::new();
+
+    repo.run_stax(&["bc", "missing-parent"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent");
+    repo.commit("Parent commit");
+
+    repo.run_stax(&["bc", "missing-child"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child");
+    repo.commit("Child commit");
+
+    // Delete parent branch, leaving child metadata stale.
+    let delete_parent = repo.git(&["branch", "-D", &parent]);
+    assert!(
+        delete_parent.status.success(),
+        "Failed to delete parent branch: {}",
+        TestRepo::stderr(&delete_parent)
+    );
+
+    let output = repo.run_stax(&["restack", "--quiet"]);
+    assert!(
+        output.status.success(),
+        "restack failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let metadata_ref = format!("refs/branch-metadata/{}", child);
+    let metadata_output = repo.git(&["show", &metadata_ref]);
+    assert!(
+        metadata_output.status.success(),
+        "Failed to read metadata: {}",
+        TestRepo::stderr(&metadata_output)
+    );
+    let metadata: Value =
+        serde_json::from_str(&TestRepo::stdout(&metadata_output)).expect("Invalid JSON metadata");
+    assert_eq!(
+        metadata["parentBranchName"], "main",
+        "Expected missing-parent child to be reparented to trunk, metadata was: {}",
+        metadata
+    );
+}
+
+#[test]
+fn test_restack_cleanup_reparents_children_before_deleting_merged_parent() {
+    let repo = TestRepo::new();
+
+    // Stack A: main -> merged-parent -> merged-child
+    repo.run_stax(&["bc", "merged-parent"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent");
+    repo.commit("Parent commit");
+
+    repo.run_stax(&["bc", "merged-child"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child");
+    repo.commit("Child commit");
+
+    // Merge parent into trunk so cleanup will consider it.
+    repo.run_stax(&["t"]);
+    let merge_parent = repo.git(&["merge", "--no-ff", &parent, "-m", "Merge parent"]);
+    assert!(
+        merge_parent.status.success(),
+        "Failed to merge parent into main: {}",
+        TestRepo::stderr(&merge_parent)
+    );
+
+    // Stack B: make another branch need restack so cleanup path executes.
+    repo.run_stax(&["bc", "cleanup-trigger"]);
+    let trigger = repo.current_branch();
+    repo.create_file("trigger.txt", "trigger");
+    repo.commit("Trigger commit");
+
+    repo.run_stax(&["t"]);
+    repo.create_file("main-update.txt", "main update");
+    repo.commit("Main update");
+    repo.run_stax(&["checkout", &trigger]);
+
+    let output = repo.run_stax(&["restack", "--yes"]);
+    assert!(
+        output.status.success(),
+        "restack failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let branches = repo.list_branches();
+    assert!(
+        !branches.iter().any(|b| b == &parent),
+        "Expected merged parent branch to be deleted during cleanup"
+    );
+
+    let metadata_ref = format!("refs/branch-metadata/{}", child);
+    let metadata_output = repo.git(&["show", &metadata_ref]);
+    assert!(
+        metadata_output.status.success(),
+        "Failed to read child metadata after cleanup: {}",
+        TestRepo::stderr(&metadata_output)
+    );
+    let metadata: Value =
+        serde_json::from_str(&TestRepo::stdout(&metadata_output)).expect("Invalid JSON metadata");
+    assert_eq!(
+        metadata["parentBranchName"], "main",
+        "Expected cleanup to reparent child before deleting parent, metadata was: {}",
+        metadata
+    );
+}
+
+#[test]
 fn test_restack_all_flag() {
     let repo = TestRepo::new();
 
@@ -1157,6 +1552,65 @@ fn test_restack_all_flag() {
     );
 }
 
+#[test]
+fn test_restack_conflict_reports_branch_progress_and_files() {
+    let repo = TestRepo::new();
+    let (parent, child) = repo.create_restack_progress_conflict_scenario();
+
+    let output = repo.run_stax(&["restack", "--yes"]);
+    assert!(
+        output.status.success(),
+        "restack failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let stdout = TestRepo::stdout(&output);
+    assert!(
+        stdout.contains("Restack stopped on conflict:"),
+        "Expected conflict heading, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains(&format!("Stopped at: {}", child)),
+        "Expected stopped-at branch, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains(&format!("Parent: {}", parent)),
+        "Expected parent branch, got: {}",
+        stdout
+    );
+    assert!(
+        stdout
+            .contains("Progress: 1 branch rebased before conflict, 0 branches remaining in stack"),
+        "Expected progress summary, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains(&format!("Completed: {}", parent)),
+        "Expected completed branch list, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("Conflicted files:") && stdout.contains("conflict.txt"),
+        "Expected conflicted files in output, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("stax restack --continue"),
+        "Expected continue guidance, got: {}",
+        stdout
+    );
+
+    let abort = repo.git(&["rebase", "--abort"]);
+    assert!(
+        abort.status.success(),
+        "Failed to abort rebase during cleanup: {}",
+        TestRepo::stderr(&abort)
+    );
+}
+
 // =============================================================================
 // Cascade Tests
 // =============================================================================
@@ -1174,6 +1628,136 @@ fn test_cascade_no_submit_keeps_original_branch() {
 
     let after = repo.current_branch();
     assert_eq!(after, original, "cascade should restore original branch");
+}
+
+#[test]
+fn test_cascade_no_submit_from_middle_restacks_full_stack() {
+    let repo = TestRepo::new();
+
+    // Build stack: main -> base -> middle -> tip.
+    repo.run_stax(&["bc", "cascade-base"]);
+    let base = repo.current_branch();
+    repo.create_file("base.txt", "base");
+    repo.commit("base commit");
+
+    repo.run_stax(&["bc", "cascade-middle"]);
+    let middle = repo.current_branch();
+    repo.create_file("middle.txt", "middle");
+    repo.commit("middle commit");
+
+    repo.run_stax(&["bc", "cascade-tip"]);
+    let tip = repo.current_branch();
+    repo.create_file("tip.txt", "tip");
+    repo.commit("tip commit");
+
+    // Advance trunk so this stack requires rebasing.
+    repo.run_stax(&["t"]);
+    repo.create_file("main-update.txt", "main update");
+    repo.commit("main update");
+
+    // Run cascade from a non-bottom branch.
+    repo.run_stax(&["checkout", &middle]);
+    let original = repo.current_branch();
+
+    let before_output = repo.run_stax(&["status", "--json"]);
+    assert!(
+        before_output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&before_output)
+    );
+    let before_json: Value =
+        serde_json::from_str(&TestRepo::stdout(&before_output)).expect("Invalid JSON");
+    let before_branches = before_json["branches"]
+        .as_array()
+        .expect("Expected branches array");
+    let tracked = [&base, &middle, &tip];
+    assert!(
+        tracked.iter().any(|name| {
+            before_branches
+                .iter()
+                .find(|b| b["name"].as_str() == Some(name.as_str()))
+                .and_then(|b| b["needs_restack"].as_bool())
+                .unwrap_or(false)
+        }),
+        "Expected at least one stack branch to need restack before cascade"
+    );
+
+    let output = repo.run_stax(&["cascade", "--no-submit"]);
+    assert!(
+        output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    let after = repo.current_branch();
+    assert_eq!(after, original, "cascade should restore original branch");
+
+    let after_output = repo.run_stax(&["status", "--json"]);
+    assert!(
+        after_output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&after_output)
+    );
+    let after_json: Value =
+        serde_json::from_str(&TestRepo::stdout(&after_output)).expect("Invalid JSON");
+    let after_branches = after_json["branches"]
+        .as_array()
+        .expect("Expected branches array");
+    for name in tracked {
+        let branch = after_branches
+            .iter()
+            .find(|b| b["name"].as_str() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("Missing branch {} in status output", name));
+        assert_eq!(
+            branch["needs_restack"],
+            Value::Bool(false),
+            "Expected {} to be fully restacked by cascade",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_cascade_conflict_reports_restack_context() {
+    let repo = TestRepo::new();
+    let (_parent, child) = repo.create_restack_progress_conflict_scenario();
+
+    let output = repo.run_stax(&["cascade", "--no-submit"]);
+    assert!(
+        output.status.success(),
+        "cascade failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+
+    let stdout = TestRepo::stdout(&output);
+    assert!(
+        stdout.contains("Cascading stack..."),
+        "Expected cascade banner, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("Restack stopped on conflict:"),
+        "Expected restack conflict block, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains(&format!("Stopped at: {}", child)),
+        "Expected stopped-at branch in cascade output, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("Conflicted files:") && stdout.contains("conflict.txt"),
+        "Expected conflicted files in cascade output, got: {}",
+        stdout
+    );
+
+    let abort = repo.git(&["rebase", "--abort"]);
+    assert!(
+        abort.status.success(),
+        "Failed to abort rebase during cleanup: {}",
+        TestRepo::stderr(&abort)
+    );
 }
 
 // =============================================================================
@@ -1304,9 +1888,12 @@ fn test_config_command() {
 
 #[test]
 fn test_status_outside_git_repo() {
-    let dir = TempDir::new().expect("Failed to create temp dir");
+    #[cfg(unix)]
+    let dir = TempDir::new_in("/tmp").expect("Failed to create external temp dir");
+    #[cfg(not(unix))]
+    let dir = TempDir::new().expect("Failed to create external temp dir");
 
-    let output = Command::new(stax_bin())
+    let output = sanitized_stax_command()
         .args(["status"])
         .current_dir(dir.path())
         .output()
@@ -1586,6 +2173,35 @@ fn test_sync_with_feature_branch() {
     assert!(
         stdout.contains("Sync") || stdout.contains("complete") || stdout.contains("Updating"),
         "Expected sync output, got: {}",
+        stdout
+    );
+}
+
+#[test]
+fn test_sync_verbose_shows_step_timing_summary() {
+    let repo = TestRepo::new_with_remote();
+
+    let output = repo.run_stax(&["sync", "--force", "--verbose"]);
+    assert!(
+        output.status.success(),
+        "Failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    let stdout = TestRepo::stdout(&output);
+    assert!(
+        stdout.contains("Sync timing summary:"),
+        "Expected timing summary in verbose sync output, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("fetch origin"),
+        "Expected fetch step timing in verbose sync output, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("total"),
+        "Expected total timing in verbose sync output, got: {}",
         stdout
     );
 }
@@ -2993,6 +3609,59 @@ fn test_sync_detects_branch_with_deleted_remote() {
 }
 
 #[test]
+fn test_sync_does_not_delete_untracked_upstream_gone_by_default() {
+    let repo = TestRepo::new_with_remote();
+
+    // Create an untracked branch (no stax metadata), push, then delete remote.
+    repo.git(&["checkout", "-b", "manual-upstream-gone"]);
+    repo.create_file("manual.txt", "manual branch content");
+    repo.commit("Manual branch commit");
+    repo.git(&["push", "-u", "origin", "manual-upstream-gone"]);
+    repo.git(&["checkout", "main"]);
+    repo.git(&["push", "origin", "--delete", "manual-upstream-gone"]);
+
+    // Default sync behavior should not touch untracked local branches.
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(
+        output.status.success(),
+        "Sync failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    let branches = repo.list_branches();
+    assert!(
+        branches.iter().any(|b| b == "manual-upstream-gone"),
+        "Expected untracked upstream-gone branch to remain without --delete-upstream-gone"
+    );
+}
+
+#[test]
+fn test_sync_delete_upstream_gone_deletes_untracked_local_branch() {
+    let repo = TestRepo::new_with_remote();
+
+    // Create an untracked branch (no stax metadata), push, then delete remote.
+    repo.git(&["checkout", "-b", "manual-upstream-gone"]);
+    repo.create_file("manual.txt", "manual branch content");
+    repo.commit("Manual branch commit");
+    repo.git(&["push", "-u", "origin", "manual-upstream-gone"]);
+    repo.git(&["checkout", "main"]);
+    repo.git(&["push", "origin", "--delete", "manual-upstream-gone"]);
+
+    let output = repo.run_stax(&["sync", "--force", "--delete-upstream-gone"]);
+    assert!(
+        output.status.success(),
+        "Sync failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    let branches = repo.list_branches();
+    assert!(
+        !branches.iter().any(|b| b == "manual-upstream-gone"),
+        "Expected --delete-upstream-gone to delete the stale local branch"
+    );
+}
+
+#[test]
 fn test_sync_detects_branch_with_empty_diff_against_trunk() {
     let repo = TestRepo::new_with_remote();
 
@@ -3079,6 +3748,73 @@ fn test_sync_on_merged_branch_checkouts_parent() {
         // Branch was deleted, should be on main
         assert_eq!(current, "main", "Should be on main after branch deletion");
     }
+}
+
+#[test]
+fn test_sync_on_merged_branch_with_missing_parent_falls_back_to_trunk() {
+    let repo = TestRepo::new_with_remote();
+
+    // Create parent branch
+    repo.run_stax(&["bc", "feature-parent"]);
+    let parent_branch = repo.current_branch();
+    repo.create_file("parent.txt", "parent content");
+    repo.commit("Parent commit");
+    let push_parent = repo.git(&["push", "-u", "origin", &parent_branch]);
+    assert!(
+        push_parent.status.success(),
+        "Failed to push parent branch: {}",
+        TestRepo::stderr(&push_parent)
+    );
+
+    // Create child branch on top of parent
+    repo.run_stax(&["bc", "feature-child"]);
+    let child_branch = repo.current_branch();
+    repo.create_file("child.txt", "child content");
+    repo.commit("Child commit");
+    let push_child = repo.git(&["push", "-u", "origin", &child_branch]);
+    assert!(
+        push_child.status.success(),
+        "Failed to push child branch: {}",
+        TestRepo::stderr(&push_child)
+    );
+
+    // Remove parent branch, leaving child's metadata with a missing parent.
+    let delete_parent_local = repo.git(&["branch", "-D", &parent_branch]);
+    assert!(
+        delete_parent_local.status.success(),
+        "Failed to delete local parent branch: {}",
+        TestRepo::stderr(&delete_parent_local)
+    );
+    let delete_parent_remote = repo.git(&["push", "origin", "--delete", &parent_branch]);
+    assert!(
+        delete_parent_remote.status.success(),
+        "Failed to delete remote parent branch: {}",
+        TestRepo::stderr(&delete_parent_remote)
+    );
+
+    // Mark child branch as merged on remote.
+    repo.merge_branch_on_remote(&child_branch);
+
+    // Stay on child branch so sync has to checkout a parent before deleting it.
+    assert_eq!(repo.current_branch(), child_branch);
+
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(
+        output.status.success(),
+        "Sync failed: {}",
+        TestRepo::stderr(&output)
+    );
+
+    // Sync should fall back to trunk and still delete the merged child branch.
+    assert_eq!(
+        repo.current_branch(),
+        "main",
+        "Expected sync to fallback to trunk when parent branch is missing"
+    );
+    assert!(
+        !repo.list_branches().iter().any(|b| b == &child_branch),
+        "Expected merged child branch to be deleted"
+    );
 }
 
 #[test]
@@ -3235,9 +3971,9 @@ fn test_sync_updates_trunk_after_branch_deletion_checkout() {
         stdout
     );
 
-    // Should show trunk update succeeded
+    // Should show trunk update succeeded ("✓ Update main" in the sync output)
     assert!(
-        stdout.contains("Updating main"),
+        stdout.contains("Update main"),
         "Expected trunk update message. Got:\n{}",
         stdout
     );
@@ -3383,6 +4119,182 @@ fn test_sync_detects_merged_branch_when_local_trunk_diverged() {
     );
 }
 
+#[test]
+fn test_sync_restack_handles_squash_merged_middle_branch() {
+    let repo = TestRepo::new_with_remote();
+
+    // Build stack: main -> parent -> child
+    repo.run_stax(&["bc", "middle-squash-parent"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent 1\n");
+    repo.commit("Parent commit 1");
+    repo.create_file("parent.txt", "parent 1\nparent 2\n");
+    repo.commit("Parent commit 2");
+    repo.git(&["push", "-u", "origin", &parent]);
+
+    repo.run_stax(&["bc", "middle-squash-child"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child change\n");
+    repo.commit("Child commit");
+    repo.git(&["push", "-u", "origin", &child]);
+
+    // Squash-merge parent branch on remote and delete it.
+    let remote_path = repo.remote_path().expect("No remote configured");
+    let clone_dir = test_tempdir();
+    let run_remote_git = |args: &[&str]| {
+        let output = hermetic_git_command()
+            .args(args)
+            .current_dir(clone_dir.path())
+            .output()
+            .expect("Failed to run git in remote clone");
+        assert!(
+            output.status.success(),
+            "git {:?} failed\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_remote_git(&["clone", remote_path.to_str().unwrap(), "."]);
+    run_remote_git(&["checkout", "-B", "main", "origin/main"]);
+    run_remote_git(&["config", "user.email", "merger@test.com"]);
+    run_remote_git(&["config", "user.name", "Merger"]);
+    run_remote_git(&["fetch", "origin", &parent]);
+    run_remote_git(&["merge", "--squash", &format!("origin/{}", parent)]);
+    run_remote_git(&["commit", "-m", "Squash merge parent"]);
+    run_remote_git(&["push", "origin", "main"]);
+    run_remote_git(&["push", "origin", "--delete", &parent]);
+
+    repo.run_stax(&["checkout", &child]);
+
+    let output = repo.run_stax(&["sync", "--restack", "--force"]);
+    assert!(
+        output.status.success(),
+        "sync --restack failed\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+    assert!(
+        !TestRepo::stdout(&output).contains("conflict"),
+        "Expected provenance-aware restack to avoid conflict for child-only commit.\nstdout: {}",
+        TestRepo::stdout(&output)
+    );
+
+    // Parent branch should be cleaned up after sync.
+    let branches = repo.list_branches();
+    assert!(
+        !branches.iter().any(|b| b == &parent),
+        "Expected merged parent branch to be deleted"
+    );
+
+    // Child should contain only its own commit relative to main.
+    let count_output = repo.git(&["rev-list", "--count", &format!("main..{}", child)]);
+    assert!(count_output.status.success());
+    let unique_commits = String::from_utf8_lossy(&count_output.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        unique_commits, "1",
+        "Expected child to keep only novel commits after provenance-aware restack"
+    );
+}
+
+#[test]
+fn test_sync_restack_handles_squash_merged_parent_after_trunk_advances() {
+    let repo = TestRepo::new_with_remote();
+
+    // Build stack: main -> parent -> child
+    repo.run_stax(&["bc", "sync-squash-parent"]);
+    let parent = repo.current_branch();
+    repo.create_file("parent.txt", "parent 1\n");
+    repo.commit("Parent commit 1");
+    repo.git(&["push", "-u", "origin", &parent]);
+
+    repo.run_stax(&["bc", "sync-squash-child"]);
+    let child = repo.current_branch();
+    repo.create_file("child.txt", "child change\n");
+    repo.commit("Child commit");
+    repo.git(&["push", "-u", "origin", &child]);
+
+    // Squash-merge parent on remote, advance trunk, then delete parent branch.
+    let remote_path = repo.remote_path().expect("No remote configured");
+    let clone_dir = test_tempdir();
+    let run_remote_git = |args: &[&str]| {
+        let output = hermetic_git_command()
+            .args(args)
+            .current_dir(clone_dir.path())
+            .output()
+            .expect("Failed to run git in remote clone");
+        assert!(
+            output.status.success(),
+            "git {:?} failed\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_remote_git(&["clone", remote_path.to_str().unwrap(), "."]);
+    run_remote_git(&["checkout", "-B", "main", "origin/main"]);
+    run_remote_git(&["config", "user.email", "merger@test.com"]);
+    run_remote_git(&["config", "user.name", "Merger"]);
+    run_remote_git(&["fetch", "origin", &parent]);
+    run_remote_git(&["merge", "--squash", &format!("origin/{}", parent)]);
+    run_remote_git(&["commit", "-m", "Squash merge parent"]);
+    // Advance trunk with unrelated work after squash merge.
+    std::fs::write(clone_dir.path().join("later.txt"), "later trunk work\n").unwrap();
+    run_remote_git(&["add", "later.txt"]);
+    run_remote_git(&["commit", "-m", "Later trunk commit"]);
+    run_remote_git(&["push", "origin", "main"]);
+    run_remote_git(&["push", "origin", "--delete", &parent]);
+
+    repo.run_stax(&["checkout", &child]);
+
+    let output = repo.run_stax(&["sync", "--restack", "--force"]);
+    assert!(
+        output.status.success(),
+        "sync --restack failed after trunk advanced\nstdout: {}\nstderr: {}",
+        TestRepo::stdout(&output),
+        TestRepo::stderr(&output)
+    );
+    assert!(
+        !TestRepo::stdout(&output).contains("conflict"),
+        "Expected no conflict after provenance-aware sync restack.\nstdout: {}",
+        TestRepo::stdout(&output)
+    );
+
+    // Parent branch should be cleaned up.
+    let branches = repo.list_branches();
+    assert!(
+        !branches.iter().any(|b| b == &parent),
+        "Expected merged parent branch to be deleted"
+    );
+
+    // Child metadata should be reparented to trunk.
+    let metadata_ref = format!("refs/branch-metadata/{}", child);
+    let metadata_output = repo.git(&["show", &metadata_ref]);
+    assert!(
+        metadata_output.status.success(),
+        "Failed to read metadata: {}",
+        TestRepo::stderr(&metadata_output)
+    );
+    let metadata: Value =
+        serde_json::from_str(&TestRepo::stdout(&metadata_output)).expect("Invalid JSON metadata");
+    assert_eq!(
+        metadata["parentBranchName"], "main",
+        "Expected child reparented to trunk, metadata was: {}",
+        metadata
+    );
+
+    // Child should have only its own commit relative to main.
+    let count_output = repo.git(&["rev-list", "--count", &format!("main..{}", child)]);
+    assert!(count_output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&count_output.stdout).trim(),
+        "1",
+        "Expected child to keep only novel commits after sync restack with advanced trunk"
+    );
+}
+
 // =============================================================================
 // Merge Command Tests
 // =============================================================================
@@ -3407,6 +4319,10 @@ fn test_merge_help() {
     assert!(
         stdout.contains("--no-delete"),
         "Expected --no-delete flag in help"
+    );
+    assert!(
+        stdout.contains("--no-sync"),
+        "Expected --no-sync flag in help"
     );
     assert!(
         stdout.contains("--no-wait"),
@@ -3575,7 +4491,7 @@ fn test_merge_scope_stacked_branches() {
 fn test_merge_from_middle_of_stack() {
     let repo = TestRepo::new_with_remote();
 
-    // Create a stack of 3 branches
+    // Create a stack of 3 branches, capturing the actual names (may include configured prefix)
     repo.run_stax(&["bc", "stack-a"]);
     repo.create_file("a.txt", "content a");
     repo.commit("Feature A");
@@ -3583,13 +4499,14 @@ fn test_merge_from_middle_of_stack() {
     repo.run_stax(&["bc", "stack-b"]);
     repo.create_file("b.txt", "content b");
     repo.commit("Feature B");
+    let branch_b = repo.current_branch();
 
     repo.run_stax(&["bc", "stack-c"]);
     repo.create_file("c.txt", "content c");
     repo.commit("Feature C");
 
-    // Go to the middle branch
-    repo.run_stax(&["checkout", "stack-b"]);
+    // Go to the middle branch using its actual name
+    repo.run_stax(&["checkout", &branch_b]);
     assert!(repo.current_branch().contains("stack-b"));
 
     // Merge dry-run should only show stack-a and stack-b (not stack-c)
@@ -3839,6 +4756,7 @@ fn test_merge_combined_flags() {
         "--method",
         "squash",
         "--no-delete",
+        "--no-sync",
         "--no-wait",
         "--timeout",
         "10",
@@ -3864,10 +4782,17 @@ mod github_mock_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn write_test_config(home: &Path, api_base_url: &str) {
+        write_test_config_with_submit(home, api_base_url, None);
+    }
+
+    fn write_test_config_with_submit(home: &Path, api_base_url: &str, stack_links: Option<&str>) {
         let config_dir = home.join(".config").join("stax");
         std::fs::create_dir_all(&config_dir).expect("Failed to create config dir");
         let config_path = config_dir.join("config.toml");
-        let config = format!("[remote]\napi_base_url = \"{}\"\n", api_base_url);
+        let mut config = format!("[remote]\napi_base_url = \"{}\"\n", api_base_url);
+        if let Some(mode) = stack_links {
+            config.push_str(&format!("\n[submit]\nstack_links = \"{}\"\n", mode));
+        }
         fs::write(&config_path, config).expect("Failed to write config");
     }
 
@@ -3881,7 +4806,7 @@ mod github_mock_tests {
 
     fn git_with_env(repo: &TestRepo, home: &Path, args: &[&str]) -> Output {
         let gitconfig = ensure_empty_gitconfig(home);
-        Command::new("git")
+        hermetic_git_command()
             .args(args)
             .current_dir(repo.path())
             .env("HOME", home)
@@ -3892,14 +4817,14 @@ mod github_mock_tests {
     }
 
     fn setup_fake_github_remote(repo: &TestRepo, home: &Path) -> TempDir {
-        let remote_root = TempDir::new().expect("Failed to create temp remote root");
+        let remote_root = super::test_tempdir();
         let remote_repo = remote_root.path().join("test").join("repo.git");
         if let Some(parent) = remote_repo.parent() {
             std::fs::create_dir_all(parent).expect("Failed to create remote parent dirs");
         }
         std::fs::create_dir_all(&remote_repo).expect("Failed to create remote repo dir");
 
-        Command::new("git")
+        hermetic_git_command()
             .args(["init", "--bare"])
             .current_dir(&remote_repo)
             .output()
@@ -3947,6 +4872,82 @@ mod github_mock_tests {
         remote_root
     }
 
+    fn find_request_index(
+        requests: &[wiremock::Request],
+        method_name: &str,
+        path_name: &str,
+    ) -> usize {
+        requests
+            .iter()
+            .position(|request| {
+                request.method.as_str() == method_name && request.url.path() == path_name
+            })
+            .unwrap_or_else(|| panic!("Did not find request {} {}", method_name, path_name))
+    }
+
+    fn issue_comment_fixture(id: u64, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "node_id": format!("IC_test_{}", id),
+            "url": format!("https://api.github.com/repos/test/repo/issues/comments/{}", id),
+            "html_url": format!("https://github.com/test/repo/pull/42#issuecomment-{}", id),
+            "issue_url": "https://api.github.com/repos/test/repo/issues/42",
+            "body": body,
+            "user": {
+                "login": "stax",
+                "id": 1,
+                "node_id": "MDQ6VXNlcjE=",
+                "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
+                "gravatar_id": "",
+                "url": "https://api.github.com/users/stax",
+                "html_url": "https://github.com/stax",
+                "followers_url": "https://api.github.com/users/stax/followers",
+                "following_url": "https://api.github.com/users/stax/following{/other_user}",
+                "gists_url": "https://api.github.com/users/stax/gists{/gist_id}",
+                "starred_url": "https://api.github.com/users/stax/starred{/owner}{/repo}",
+                "subscriptions_url": "https://api.github.com/users/stax/subscriptions",
+                "organizations_url": "https://api.github.com/users/stax/orgs",
+                "repos_url": "https://api.github.com/users/stax/repos",
+                "events_url": "https://api.github.com/users/stax/events{/privacy}",
+                "received_events_url": "https://api.github.com/users/stax/received_events",
+                "type": "User",
+                "site_admin": false
+            },
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z"
+        })
+    }
+
+    fn squash_merge_branch_on_fake_remote(remote_root: &TempDir, branch: &str) {
+        let remote_repo = remote_root.path().join("test").join("repo.git");
+        let clone_dir = super::test_tempdir();
+
+        let run_remote_git = |args: &[&str]| {
+            let output = hermetic_git_command()
+                .args(args)
+                .current_dir(clone_dir.path())
+                .output()
+                .expect("Failed to run git in fake remote clone");
+            assert!(
+                output.status.success(),
+                "git {:?} failed\nstdout: {}\nstderr: {}",
+                args,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        run_remote_git(&["clone", remote_repo.to_str().unwrap(), "."]);
+        run_remote_git(&["checkout", "-B", "main", "origin/main"]);
+        run_remote_git(&["config", "user.email", "merger@test.com"]);
+        run_remote_git(&["config", "user.name", "Merger"]);
+        run_remote_git(&["fetch", "origin", branch]);
+        run_remote_git(&["merge", "--squash", &format!("origin/{}", branch)]);
+        run_remote_git(&["commit", "-m", &format!("Squash merge {}", branch)]);
+        run_remote_git(&["push", "origin", "main"]);
+        run_remote_git(&["push", "origin", "--delete", branch]);
+    }
+
     fn run_stax_with_env(repo: &TestRepo, home: &Path, args: &[&str]) -> Output {
         let gitconfig = ensure_empty_gitconfig(home);
         Command::new(stax_bin())
@@ -3956,8 +4957,35 @@ mod github_mock_tests {
             .env("GIT_CONFIG_GLOBAL", &gitconfig)
             .env("GIT_CONFIG_SYSTEM", &gitconfig)
             .env("STAX_GITHUB_TOKEN", "mock-token")
+            .env("STAX_DISABLE_UPDATE_CHECK", "1")
             .output()
             .expect("Failed to execute stax")
+    }
+
+    fn setup_branch_with_remote(home: &Path, branch: &str) -> TestRepo {
+        let repo = TestRepo::new();
+        let _remote_root = setup_fake_github_remote(&repo, home);
+
+        let output = run_stax_with_env(&repo, home, &["bc", branch]);
+        assert!(
+            output.status.success(),
+            "Failed to create branch {}: {}",
+            branch,
+            TestRepo::stderr(&output)
+        );
+
+        repo.create_file("feature.txt", &format!("content for {}\n", branch));
+        repo.commit(&format!("Add {}", branch));
+
+        let push = git_with_env(&repo, home, &["push", "-u", "origin", branch]);
+        assert!(
+            push.status.success(),
+            "Failed to push branch {}: {}",
+            branch,
+            TestRepo::stderr(&push)
+        );
+
+        repo
     }
 
     /// Create a test repo configured to use a mock GitHub API
@@ -4038,7 +5066,7 @@ mod github_mock_tests {
             .mount(&mock_server)
             .await;
 
-        let home = TempDir::new().expect("Failed to create temp home");
+        let home = super::test_tempdir();
         let repo = TestRepo::new();
         let _remote_root = setup_fake_github_remote(&repo, home.path());
         write_test_config(home.path(), &mock_server.uri());
@@ -4097,7 +5125,7 @@ mod github_mock_tests {
             .mount(&mock_server)
             .await;
 
-        let home = TempDir::new().expect("Failed to create temp home");
+        let home = super::test_tempdir();
         let repo = TestRepo::new();
         let _remote_root = setup_fake_github_remote(&repo, home.path());
         write_test_config(home.path(), &mock_server.uri());
@@ -4133,6 +5161,1060 @@ mod github_mock_tests {
             !metadata.contains("\"number\":99"),
             "Expected PR number not to be persisted for fork, got: {}",
             metadata
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_default_comment_mode_updates_comment_and_removes_body_block() {
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        write_test_config(home.path(), &mock_server.uri());
+        let repo = setup_branch_with_remote(home.path(), "feature-comment");
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/42",
+                    "id": 42,
+                    "number": 42,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "feature-comment", "sha": "aaaa", "label": "test:feature-comment" },
+                    "base": { "ref": "main", "sha": "bbbb" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                issue_comment_fixture(901, "<!-- stax-stack-comment -->\nold")
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/issues/comments/901"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_comment_fixture(
+                    901,
+                    "<!-- stax-stack-comment -->\nupdated",
+                )),
+            )
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "body": "## Summary\n\nhello\n\n<!-- stax-stack-links:start -->\nold\n<!-- stax-stack-links:end -->",
+                "head": { "ref": "feature-comment", "sha": "aaaa", "label": "test:feature-comment" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feature-comment", "sha": "aaaa", "label": "test:feature-comment" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_env(&repo, home.path(), &["submit", "--yes", "--no-prompt"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(requests.iter().any(|request| {
+            request.method.as_str() == "PATCH"
+                && request.url.path() == "/repos/test/repo/issues/comments/901"
+        }));
+        let body_patch = requests
+            .iter()
+            .find(|request| {
+                request.method.as_str() == "PATCH"
+                    && request.url.path() == "/repos/test/repo/pulls/42"
+            })
+            .expect("missing body patch");
+        let payload: serde_json::Value = serde_json::from_slice(&body_patch.body).unwrap();
+        assert_eq!(payload["body"], "## Summary\n\nhello");
+    }
+
+    #[tokio::test]
+    async fn test_submit_body_mode_removes_comment_and_writes_body_block() {
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        write_test_config_with_submit(home.path(), &mock_server.uri(), Some("body"));
+        let repo = setup_branch_with_remote(home.path(), "feature-body");
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/42",
+                    "id": 42,
+                    "number": 42,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "feature-body", "sha": "aaaa", "label": "test:feature-body" },
+                    "base": { "ref": "main", "sha": "bbbb" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                issue_comment_fixture(901, "<!-- stax-stack-comment -->\nold")
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/test/repo/issues/comments/901"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "body": "## Summary\n\nhello",
+                "head": { "ref": "feature-body", "sha": "aaaa", "label": "test:feature-body" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feature-body", "sha": "aaaa", "label": "test:feature-body" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_env(&repo, home.path(), &["submit", "--yes", "--no-prompt"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(requests.iter().any(|request| {
+            request.method.as_str() == "DELETE"
+                && request.url.path() == "/repos/test/repo/issues/comments/901"
+        }));
+        let body_patch = requests
+            .iter()
+            .find(|request| {
+                request.method.as_str() == "PATCH"
+                    && request.url.path() == "/repos/test/repo/pulls/42"
+            })
+            .expect("missing body patch");
+        let payload: serde_json::Value = serde_json::from_slice(&body_patch.body).unwrap();
+        let body = payload["body"].as_str().unwrap();
+        assert!(body.starts_with("## Summary\n\nhello"));
+        assert!(body.contains("<!-- stax-stack-links:start -->"));
+        assert!(body.contains("## Stack Links"));
+    }
+
+    #[tokio::test]
+    async fn test_submit_both_mode_updates_comment_and_body() {
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        write_test_config_with_submit(home.path(), &mock_server.uri(), Some("both"));
+        let repo = setup_branch_with_remote(home.path(), "feature-both");
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/42",
+                    "id": 42,
+                    "number": 42,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "feature-both", "sha": "aaaa", "label": "test:feature-both" },
+                    "base": { "ref": "main", "sha": "bbbb" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                issue_comment_fixture(901, "<!-- stax-stack-comment -->\nold")
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/issues/comments/901"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_comment_fixture(
+                    901,
+                    "<!-- stax-stack-comment -->\nupdated",
+                )),
+            )
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "body": "## Summary\n\nhello",
+                "head": { "ref": "feature-both", "sha": "aaaa", "label": "test:feature-both" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feature-both", "sha": "aaaa", "label": "test:feature-both" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_env(&repo, home.path(), &["submit", "--yes", "--no-prompt"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(requests.iter().any(|request| {
+            request.method.as_str() == "PATCH"
+                && request.url.path() == "/repos/test/repo/issues/comments/901"
+        }));
+        let body_patch = requests
+            .iter()
+            .find(|request| {
+                request.method.as_str() == "PATCH"
+                    && request.url.path() == "/repos/test/repo/pulls/42"
+            })
+            .expect("missing body patch");
+        let payload: serde_json::Value = serde_json::from_slice(&body_patch.body).unwrap();
+        assert!(payload["body"]
+            .as_str()
+            .unwrap()
+            .contains("<!-- stax-stack-links:start -->"));
+    }
+
+    #[tokio::test]
+    async fn test_submit_off_mode_removes_comment_and_body_block() {
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        write_test_config_with_submit(home.path(), &mock_server.uri(), Some("off"));
+        let repo = setup_branch_with_remote(home.path(), "feature-off");
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/42",
+                    "id": 42,
+                    "number": 42,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "feature-off", "sha": "aaaa", "label": "test:feature-off" },
+                    "base": { "ref": "main", "sha": "bbbb" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                issue_comment_fixture(901, "<!-- stax-stack-comment -->\nold")
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/test/repo/issues/comments/901"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "body": "## Summary\n\nhello\n\n<!-- stax-stack-links:start -->\nold\n<!-- stax-stack-links:end -->",
+                "head": { "ref": "feature-off", "sha": "aaaa", "label": "test:feature-off" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/42",
+                "id": 42,
+                "number": 42,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feature-off", "sha": "aaaa", "label": "test:feature-off" },
+                "base": { "ref": "main", "sha": "bbbb" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_env(&repo, home.path(), &["submit", "--yes", "--no-prompt"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(requests.iter().any(|request| {
+            request.method.as_str() == "DELETE"
+                && request.url.path() == "/repos/test/repo/issues/comments/901"
+        }));
+        let body_patch = requests
+            .iter()
+            .find(|request| {
+                request.method.as_str() == "PATCH"
+                    && request.url.path() == "/repos/test/repo/pulls/42"
+            })
+            .expect("missing body patch");
+        let payload: serde_json::Value = serde_json::from_slice(&body_patch.body).unwrap();
+        assert_eq!(payload["body"], "## Summary\n\nhello");
+    }
+
+    #[tokio::test]
+    async fn test_merge_already_merged_pr_still_rebases_next_branch_and_reparents_metadata() {
+        let mock_server = MockServer::start().await;
+
+        // Resolve PRs for both stack branches during merge scope validation.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/101",
+                    "id": 101,
+                    "number": 101,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "merge-a", "sha": "sha-a", "label": "test:merge-a" },
+                    "base": { "ref": "main", "sha": "main-sha" }
+                },
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/102",
+                    "id": 102,
+                    "number": 102,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                    "base": { "ref": "merge-a", "sha": "sha-a" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        // PR #101 is already merged.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/101"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/101",
+                "id": 101,
+                "number": 101,
+                "state": "closed",
+                "draft": false,
+                "merged_at": "2024-01-01T00:00:00Z",
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": "merge-a", "sha": "sha-a", "label": "test:merge-a" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        // PR #102 remains open and mergeable.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/102",
+                "id": 102,
+                "number": 102,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                "base": { "ref": "merge-a", "sha": "sha-a" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        // During the "already merged" path, merge must still retarget the next PR to trunk.
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/102",
+                "id": 102,
+                "number": 102,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        // Merge PR #102 when command reaches the second step.
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/102/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let home = super::test_tempdir();
+        let repo = TestRepo::new();
+        let remote_root = setup_fake_github_remote(&repo, home.path());
+        write_test_config(home.path(), &mock_server.uri());
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "merge-a"]);
+        assert!(
+            output.status.success(),
+            "Failed to create merge-a: {}",
+            TestRepo::stderr(&output)
+        );
+        let branch_a = repo.current_branch();
+        repo.create_file("parent.txt", "parent 1\n");
+        repo.commit("Parent commit 1");
+        repo.create_file("parent.txt", "parent 1\nparent 2\n");
+        repo.commit("Parent commit 2");
+        let push_a = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_a]);
+        assert!(
+            push_a.status.success(),
+            "Failed to push merge-a: {}",
+            TestRepo::stderr(&push_a)
+        );
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "merge-b"]);
+        assert!(
+            output.status.success(),
+            "Failed to create merge-b: {}",
+            TestRepo::stderr(&output)
+        );
+        let branch_b = repo.current_branch();
+        repo.create_file("b.txt", "b");
+        repo.commit("B");
+        let push_b = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_b]);
+        assert!(
+            push_b.status.success(),
+            "Failed to push merge-b: {}",
+            TestRepo::stderr(&push_b)
+        );
+
+        // Simulate GitHub squash-merging the first branch before running stax merge.
+        squash_merge_branch_on_fake_remote(&remote_root, &branch_a);
+
+        // Start from the top branch so merge scope is [merge-a, merge-b].
+        let merge_output = run_stax_with_env(
+            &repo,
+            home.path(),
+            &["merge", "--yes", "--no-wait", "--no-delete", "--no-sync"],
+        );
+        assert!(
+            merge_output.status.success(),
+            "Merge failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        // Verify that branch B metadata was reparented to trunk despite branch A being already merged.
+        let metadata_ref = format!("refs/branch-metadata/{}", branch_b);
+        let metadata_output = repo.git(&["show", &metadata_ref]);
+        assert!(
+            metadata_output.status.success(),
+            "Failed to read branch_b metadata: {}",
+            TestRepo::stderr(&metadata_output)
+        );
+        let metadata: Value = serde_json::from_str(&TestRepo::stdout(&metadata_output))
+            .expect("Invalid JSON metadata");
+        assert_eq!(
+            metadata["parentBranchName"], "main",
+            "Expected merge-b to be reparented to trunk, metadata was: {}",
+            metadata
+        );
+
+        let merge_stdout = TestRepo::stdout(&merge_output);
+        let merge_stderr = TestRepo::stderr(&merge_output);
+        let merge_combined = format!("{}{}", merge_stdout, merge_stderr);
+        assert!(
+            merge_stdout.contains("Already merged"),
+            "Expected merge output to include already-merged path. Output:\n{}",
+            merge_stdout
+        );
+        assert!(
+            !merge_combined.contains("Rebase conflict"),
+            "Expected provenance-aware rebase to avoid conflicts. Output:\n{}",
+            merge_combined
+        );
+
+        let unique_count = git_with_env(
+            &repo,
+            home.path(),
+            &["rev-list", "--count", &format!("origin/main..{}", branch_b)],
+        );
+        assert!(
+            unique_count.status.success(),
+            "Failed to count unique commits for {}: {}",
+            branch_b,
+            TestRepo::stderr(&unique_count)
+        );
+        assert_eq!(
+            TestRepo::stdout(&unique_count).trim(),
+            "1",
+            "Expected descendant branch to keep only novel commits after squash-merge restack"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_retargets_next_pr_before_merging_parent_pr() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/101",
+                    "id": 101,
+                    "number": 101,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "merge-a", "sha": "sha-a", "label": "test:merge-a" },
+                    "base": { "ref": "main", "sha": "main-sha" }
+                },
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/102",
+                    "id": 102,
+                    "number": 102,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                    "base": { "ref": "merge-a", "sha": "sha-a" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/101"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/101",
+                "id": 101,
+                "number": 101,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": "merge-a", "sha": "sha-a", "label": "test:merge-a" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/102",
+                "id": 102,
+                "number": 102,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                "base": { "ref": "merge-a", "sha": "sha-a" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/102",
+                "id": 102,
+                "number": 102,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "merge-b", "sha": "sha-b", "label": "test:merge-b" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/101/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-a-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/102/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-b-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let home = super::test_tempdir();
+        let repo = TestRepo::new();
+        let _remote_root = setup_fake_github_remote(&repo, home.path());
+        write_test_config(home.path(), &mock_server.uri());
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "merge-a"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+        let branch_a = repo.current_branch();
+        repo.create_file("parent.txt", "parent\n");
+        repo.commit("Parent commit");
+        let push_a = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_a]);
+        assert!(push_a.status.success(), "{}", TestRepo::stderr(&push_a));
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "merge-b"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+        let branch_b = repo.current_branch();
+        repo.create_file("child.txt", "child\n");
+        repo.commit("Child commit");
+        let push_b = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_b]);
+        assert!(push_b.status.success(), "{}", TestRepo::stderr(&push_b));
+
+        let merge_output = run_stax_with_env(
+            &repo,
+            home.path(),
+            &["merge", "--yes", "--no-wait", "--no-delete", "--no-sync"],
+        );
+        assert!(
+            merge_output.status.success(),
+            "Merge failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        let requests = mock_server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        let patch_idx = find_request_index(&requests, "PATCH", "/repos/test/repo/pulls/102");
+        let merge_idx = find_request_index(&requests, "PUT", "/repos/test/repo/pulls/101/merge");
+        assert!(
+            patch_idx < merge_idx,
+            "Expected dependent PR retarget before parent merge, requests were: {:?}",
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.url.path()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_when_ready_already_merged_pr_still_rebases_next_branch_and_reparents_metadata(
+    ) {
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        let repo = TestRepo::new();
+        let remote_root = setup_fake_github_remote(&repo, home.path());
+        write_test_config(home.path(), &mock_server.uri());
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "mwr-a"]);
+        assert!(
+            output.status.success(),
+            "Failed to create mwr-a: {}",
+            TestRepo::stderr(&output)
+        );
+        let branch_a = repo.current_branch();
+        repo.create_file("parent.txt", "parent 1\n");
+        repo.commit("Parent commit 1");
+        repo.create_file("parent.txt", "parent 1\nparent 2\n");
+        repo.commit("Parent commit 2");
+        let push_a = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_a]);
+        assert!(
+            push_a.status.success(),
+            "Failed to push mwr-a: {}",
+            TestRepo::stderr(&push_a)
+        );
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "mwr-b"]);
+        assert!(
+            output.status.success(),
+            "Failed to create mwr-b: {}",
+            TestRepo::stderr(&output)
+        );
+        let branch_b = repo.current_branch();
+        repo.create_file("b.txt", "b");
+        repo.commit("B");
+        let push_b = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_b]);
+        assert!(
+            push_b.status.success(),
+            "Failed to push mwr-b: {}",
+            TestRepo::stderr(&push_b)
+        );
+
+        // Simulate GitHub squash-merging the first branch before merge --when-ready.
+        squash_merge_branch_on_fake_remote(&remote_root, &branch_a);
+
+        // Resolve PRs for both stack branches during merge-when-ready scope validation.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/201",
+                    "id": 201,
+                    "number": 201,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": branch_a, "sha": "sha-a", "label": "test:mwr-a" },
+                    "base": { "ref": "main", "sha": "main-sha" }
+                },
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/202",
+                    "id": 202,
+                    "number": 202,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": branch_b, "sha": "sha-b", "label": "test:mwr-b" },
+                    "base": { "ref": branch_a, "sha": "sha-a" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        // PR #201 is already merged.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/201"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/201",
+                "id": 201,
+                "number": 201,
+                "state": "closed",
+                "draft": false,
+                "merged_at": "2024-01-01T00:00:00Z",
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": branch_a, "sha": "sha-a", "label": "test:mwr-a" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        // PR #202 remains open and ready.
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/202"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/202",
+                "id": 202,
+                "number": 202,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": branch_b, "sha": "sha-b", "label": "test:mwr-b" },
+                "base": { "ref": branch_a, "sha": "sha-a" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        // During the already-merged first PR path, next PR base should still be updated.
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/202"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/202",
+                "id": 202,
+                "number": 202,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": branch_b, "sha": "sha-b", "label": "test:mwr-b" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/202/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let merge_output = run_stax_with_env(
+            &repo,
+            home.path(),
+            &[
+                "merge",
+                "--when-ready",
+                "--yes",
+                "--no-delete",
+                "--timeout",
+                "1",
+                "--interval",
+                "1",
+            ],
+        );
+        assert!(
+            merge_output.status.success(),
+            "Merge-when-ready failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        let metadata_ref = format!("refs/branch-metadata/{}", branch_b);
+        let metadata_output = repo.git(&["show", &metadata_ref]);
+        assert!(
+            metadata_output.status.success(),
+            "Failed to read branch_b metadata: {}",
+            TestRepo::stderr(&metadata_output)
+        );
+        let metadata: Value = serde_json::from_str(&TestRepo::stdout(&metadata_output))
+            .expect("Invalid JSON metadata");
+        assert_eq!(
+            metadata["parentBranchName"], "main",
+            "Expected mwr-b to be reparented to trunk, metadata was: {}",
+            metadata
+        );
+
+        let merge_stdout = TestRepo::stdout(&merge_output);
+        let merge_stderr = TestRepo::stderr(&merge_output);
+        let merge_combined = format!("{}{}", merge_stdout, merge_stderr);
+        assert!(
+            merge_stdout.contains("Already merged"),
+            "Expected merge-when-ready output to include already-merged path. Output:\n{}",
+            merge_stdout
+        );
+        assert!(
+            !merge_combined.contains("Rebase conflict"),
+            "Expected provenance-aware rebase to avoid conflicts. Output:\n{}",
+            merge_combined
+        );
+
+        let unique_count = git_with_env(
+            &repo,
+            home.path(),
+            &["rev-list", "--count", &format!("origin/main..{}", branch_b)],
+        );
+        assert!(
+            unique_count.status.success(),
+            "Failed to count unique commits for {}: {}",
+            branch_b,
+            TestRepo::stderr(&unique_count)
+        );
+        assert_eq!(
+            TestRepo::stdout(&unique_count).trim(),
+            "1",
+            "Expected descendant branch to keep only novel commits after squash-merge restack"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_when_ready_retargets_next_pr_before_merging_parent_pr() {
+        let mock_server = MockServer::start().await;
+
+        let home = super::test_tempdir();
+        let repo = TestRepo::new();
+        let _remote_root = setup_fake_github_remote(&repo, home.path());
+        write_test_config(home.path(), &mock_server.uri());
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "mwr-a"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+        let branch_a = repo.current_branch();
+        repo.create_file("parent.txt", "parent\n");
+        repo.commit("Parent commit");
+        let push_a = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_a]);
+        assert!(push_a.status.success(), "{}", TestRepo::stderr(&push_a));
+
+        let output = run_stax_with_env(&repo, home.path(), &["bc", "mwr-b"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+        let branch_b = repo.current_branch();
+        repo.create_file("child.txt", "child\n");
+        repo.commit("Child commit");
+        let push_b = git_with_env(&repo, home.path(), &["push", "-u", "origin", &branch_b]);
+        assert!(push_b.status.success(), "{}", TestRepo::stderr(&push_b));
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/201",
+                    "id": 201,
+                    "number": 201,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": branch_a, "sha": "sha-a", "label": "test:mwr-a" },
+                    "base": { "ref": "main", "sha": "main-sha" }
+                },
+                {
+                    "url": "https://api.github.com/repos/test/repo/pulls/202",
+                    "id": 202,
+                    "number": 202,
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": branch_b, "sha": "sha-b", "label": "test:mwr-b" },
+                    "base": { "ref": branch_a, "sha": "sha-a" }
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/201"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/201",
+                "id": 201,
+                "number": 201,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": branch_a, "sha": "sha-a", "label": "test:mwr-a" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/202"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/202",
+                "id": 202,
+                "number": 202,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "mergeable": true,
+                "mergeable_state": "clean",
+                "head": { "ref": branch_b, "sha": "sha-b", "label": "test:mwr-b" },
+                "base": { "ref": branch_a, "sha": "sha-a" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/test/repo/pulls/202"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": "https://api.github.com/repos/test/repo/pulls/202",
+                "id": 202,
+                "number": 202,
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "mwr-b", "sha": "sha-b", "label": "test:mwr-b" },
+                "base": { "ref": "main", "sha": "main-sha" }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/201/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-a-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/test/repo/pulls/202/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "merge-b-commit",
+                "merged": true,
+                "message": "Pull Request successfully merged"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let merge_output = run_stax_with_env(
+            &repo,
+            home.path(),
+            &[
+                "merge",
+                "--when-ready",
+                "--yes",
+                "--no-delete",
+                "--timeout",
+                "1",
+                "--interval",
+                "1",
+                "--no-sync",
+            ],
+        );
+        assert!(
+            merge_output.status.success(),
+            "Merge-when-ready failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        let requests = mock_server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        let patch_idx = find_request_index(&requests, "PATCH", "/repos/test/repo/pulls/202");
+        let merge_idx = find_request_index(&requests, "PUT", "/repos/test/repo/pulls/201/merge");
+        assert!(
+            patch_idx < merge_idx,
+            "Expected dependent PR retarget before parent merge, requests were: {:?}",
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.url.path()))
+                .collect::<Vec<_>>()
         );
     }
 

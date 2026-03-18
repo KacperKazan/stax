@@ -1,7 +1,9 @@
 # Configuration
 
 ```bash
-stax config
+st config
+st config --reset-ai
+st config --reset-ai --no-prompt
 ```
 
 Main config path: `~/.config/stax/config.toml`
@@ -20,6 +22,9 @@ Main config path: `~/.config/stax/config.toml`
 # base_url = "https://github.com"
 # api_base_url = "https://github.company.com/api/v3"
 
+[submit]
+# stack_links = "comment" # "comment" | "body" | "both" | "off"
+
 [auth]
 # use_gh_cli = true
 # allow_github_token_env = false
@@ -31,6 +36,32 @@ Main config path: `~/.config/stax/config.toml`
 [ai]
 # agent = "claude" # or "codex" / "gemini" / "opencode"
 # model = "claude-sonnet-4-5-20250929"
+
+[worktree]
+# root_dir = "" # default: ~/.stax/worktrees/<repo>
+
+[worktree.hooks]
+# post_create = "" # blocking hook run in a new worktree before launch
+# post_start = ""  # background hook run after creation
+# post_go = ""     # background hook run after entering an existing worktree
+# pre_remove = ""  # blocking hook run before removal
+# post_remove = "" # background hook run after removal
+```
+
+## Reset saved AI defaults
+
+Reset the saved `[ai]` defaults and immediately choose a new agent/model pair:
+
+```bash
+st config --reset-ai
+```
+
+This clears `ai.agent` and `ai.model` from `~/.config/stax/config.toml`, then reopens the interactive picker in a real terminal and saves the new selection.
+
+If you only want to clear the saved pairing without prompting:
+
+```bash
+st config --reset-ai --no-prompt
 ```
 
 ## Branch naming format
@@ -44,6 +75,17 @@ date_format = "%m-%d"
 
 The legacy `prefix` field still works when `format` is not set.
 
+## Submit stack links placement
+
+```toml
+[submit]
+stack_links = "body"
+```
+
+`stax submit` can keep the stack links in the PR comment (`comment`), the PR body (`body`), both places (`both`), or remove stax-managed stack links entirely (`off`).
+
+When body output is enabled, stax appends a managed block to the bottom of the PR body and only rewrites that managed block on future submits.
+
 ## GitHub auth resolution order
 
 1. `STAX_GITHUB_TOKEN`
@@ -52,7 +94,7 @@ The legacy `prefix` field still works when `format` is not set.
 4. `GITHUB_TOKEN` (only if `auth.allow_github_token_env = true`)
 
 ```bash
-stax auth status
+st auth status
 ```
 
 The credentials file is written with `600` permissions.
